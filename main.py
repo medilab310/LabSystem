@@ -18142,34 +18142,21 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
     printed_on = now_colombo().strftime("%d/%m/%Y %I:%M %p")
 
     # MLT signature / details are optional (Print Layout Settings).
+    # Use the SAME footer wrapper and inline positioning for Normal Print and
+    # Letterhead Print. The old letterhead-only position:absolute image was
+    # anchored independently to the page edge, causing it to appear on a
+    # different side from the MLT name/details and Normal Print signature.
     mlt_signature_html = ""
     mlt_signature_abs_html = ""
     if (print_settings.get("show_mlt_signature") if letterhead != 0
             else print_settings.get("show_mlt_signature_normal", 1)):
-        # Embed the file itself (no network fetch) so it shows in browser,
-        # print, PDF, WhatsApp public link and JPG/PDF downloads, with or
-        # without the letterhead. Falls back to the URL if the file is not
-        # readable.
+        # Embed the file itself (no network fetch) for browser, print, PDF,
+        # WhatsApp public link and JPG/PDF downloads.
         signature_img_url = _signature_src(signature_img_url)
-        if letterhead != 0:
-            _mm = 0.2646
-            _sig_bottom_mm = round(21.0 - float(print_settings.get("sig_margin_top_px", 0) or 0) * _mm, 2)
-            _sig_right_mm = round(8.0 - float(print_settings.get("sig_margin_left_px", 0) or 0) * _mm, 2)
-            mlt_signature_abs_html = (
-                f'<img src="{signature_img_url}" alt="MLT Signature" class="sig-abs" '
-                f'style="position:absolute; right:{_sig_right_mm}mm; bottom:{_sig_bottom_mm}mm; '
-                f'height:{int(print_settings.get("sig_img_height_px", 60) or 60)}px; width:auto; '
-                f'max-width:200mm; object-fit:contain; z-index:5;" '
-                f'onerror="this.style.display=\'none\';">'
-            )
-        else:
-            mlt_signature_abs_html = ""
         mlt_signature_html = (
             f'<img src="{signature_img_url}" alt="MLT Signature" class="sig-img-new" '
             f'style="{sig_img_inline_style}" onerror="this.style.display=\'none\';">'
         )
-        if letterhead != 0:
-            mlt_signature_html = ""
     # Preserve the original Medistar print footer: MLT identity is always
     # visible. Explicitly configured values take precedence; otherwise use
     # the values displayed by the original report template.
