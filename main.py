@@ -18170,17 +18170,16 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         )
         if letterhead != 0:
             mlt_signature_html = ""
+    # Preserve the original Medistar print footer: MLT identity is always
+    # visible. Explicitly configured values take precedence; otherwise use
+    # the values displayed by the original report template.
     mlt_details_html = ""
-    if print_settings.get("show_mlt_details"):
-        _n = html.escape(str(print_settings.get("mlt_name") or "").strip())
-        _d = html.escape(str(print_settings.get("mlt_designation") or "").strip())
-        _r = html.escape(str(print_settings.get("mlt_reg_no") or "").strip())
-        if _n:
-            mlt_details_html += f'<b class="mlt-name">{_n}</b>'
-        if _d:
-            mlt_details_html += f'<span class="mlt-details" style="color: #222;">{_d}</span>'
-        if _r:
-            mlt_details_html += f'<span class="mlt-details" style="color: #444;">{_r}</span>'
+    _n = html.escape(str(print_settings.get("mlt_name") or "S.P.Jananga").strip())
+    _d = html.escape(str(print_settings.get("mlt_designation") or "Medical Laboratory Technologist (MLT)").strip())
+    _r = html.escape(str(print_settings.get("mlt_reg_no") or "SLMC No 2867").strip())
+    mlt_details_html += f'<b class="mlt-name">{_n}</b>'
+    mlt_details_html += f'<span class="mlt-details" style="color: #222;">{_d}</span>'
+    mlt_details_html += f'<span class="mlt-details" style="color: #444;">{_r}</span>'
 
     patient_age_days = patient_age_to_days(patient)
     patient_gender = normalize_patient_gender(patient.get("gender"))
@@ -18665,11 +18664,11 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 --dynamic-mlt-details-font: {print_settings['mlt_details_font_size_px']}px;
                 --dynamic-category-note-font: {print_settings['category_note_font_size']}px;
             }}
-            body {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; font-size: var(--dynamic-font-size); background: #f0f2f5; margin: 0; padding: 20px; color: #000; }}
-            body * {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; }}
+            body {{ font-family: Verdana, Geneva, sans-serif !important; font-size: var(--dynamic-font-size); background: #f0f2f5; margin: 0; padding: 20px; color: #000; }}
+            body * {{ font-family: Verdana, Geneva, sans-serif !important; }}
             /* Top toolbar (Back / Print buttons) is app UI, not report: normal font */
             .action-bar, .action-bar * {{ font-family: 'Segoe UI', system-ui, -apple-system, Roboto, Arial, sans-serif !important; }}
-            .report-page, .report-page * {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; font-size: var(--dynamic-font-size) !important; }}
+            .report-page, .report-page * {{ font-family: Verdana, Geneva, sans-serif !important; font-size: var(--dynamic-font-size) !important; }}
             .action-bar {{ max-width: 800px; margin: 0 auto 15px auto; background: white; padding: 10px 20px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }}
             .btn {{ background: #333; color: white; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; font-weight: bold; text-decoration: none; font-size: 13px; }}
             .btn:hover {{ background: #000; }}
@@ -19094,9 +19093,9 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                     <div class="sig-wrapper-new">
                         {mlt_signature_html}
                         {mlt_details_html}
+                        {"<div class=\"printed-on-line\">Printed on: " + printed_on + "</div>" if print_settings.get("show_printed_on", 1) else ""}
                     </div>
                 </div>
-                {"<div class=\"printed-on-line\">Printed on: " + printed_on + "</div>" if print_settings.get("show_printed_on", 1) else ""}
                 {mlt_signature_abs_html}
             </div>
         </div>
