@@ -10,7 +10,8 @@ import hashlib
 import base64
 import hmac
 import time
-import logging
+import traceback
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
@@ -150,6 +151,82 @@ class LibsqlRow:
         return f"<LibsqlRow {dict(zip(self._columns, self._data))!r}>"
 
 
+
+# --- Connection health helpers (added) -------------------------------------
+# On Vercel/serverless the process is frozen between requests, so the cached
+# Turso connection often comes back "stale" (Hrana stream expired / connection
+# closed). Three things are handled here:
+#   1. Normal SQL errors (duplicate column, UNIQUE, no such table...) are NOT
+#      connection failures and must not throw away the shared connection. The
+#      app triggers many of these on purpose (idempotent ALTER TABLE etc.), and
+#      every one used to force a full reconnect (TCP + TLS + auth) on the next
+#      query.
+#   2. A plain SELECT that fails because the connection is dead is retried once
+#      on a fresh connection (only when no uncommitted write is pending, so
+#      nothing can be silently lost).
+#   3. After a long idle gap the connection is checked with a tiny SELECT 1
+#      before real work starts, so the first real query doesn't hit a dead one.
+_TXN_DIRTY = False          # True while this connection has uncommitted writes
+_LAST_DB_USE = 0.0          # monotonic time of the last successful statement
+try:
+    _DB_IDLE_PING_SECONDS = float(os.getenv("DB_IDLE_PING_SECONDS", "10"))
+except ValueError:
+    _DB_IDLE_PING_SECONDS = 10.0
+
+_SQL_ERROR_MARKERS = (
+    "sqlite failure", "sqlite error", "constraint", "no such table", "no such column",
+    "duplicate column", "syntax error", "already exists", "has no column",
+    "unrecognized token", "datatype mismatch", "no such index", "not null",
+)
+
+
+def _is_sql_level_error(exc) -> bool:
+    """True when the error came from SQL itself (connection is healthy)."""
+    msg = str(exc).lower()
+    return any(m in msg for m in _SQL_ERROR_MARKERS)
+
+
+def _is_plain_select(args) -> bool:
+    try:
+        return str(args[0]).lstrip().upper().startswith("SELECT")
+    except Exception:
+        return False
+
+
+def _is_write_sql(args) -> bool:
+    """Statements that open an implicit transaction (uncommitted until commit).
+    DDL / SELECT / PRAGMA do not, so they must not block the safe SELECT retry."""
+    try:
+        first = str(args[0]).lstrip().split(None, 1)[0].upper()
+    except Exception:
+        return True
+    return first in ("INSERT", "UPDATE", "DELETE", "REPLACE", "BEGIN", "WITH", "SAVEPOINT")
+
+
+def _touch_db_use() -> None:
+    global _LAST_DB_USE
+    _LAST_DB_USE = time.monotonic()
+
+
+def _install_new_connection():
+    """Open a fresh libsql connection and make it the shared one.
+    Caller must already hold _CONNECTION_LOCK (or know no one else can race)."""
+    global _CACHED_TURSO_CONNECTION, _TXN_DIRTY
+    raw_conn = libsql.connect(database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+    _CACHED_TURSO_CONNECTION = _TursoConnectionWrapper(raw_conn)
+    _TXN_DIRTY = False
+    _touch_db_use()
+    return _CACHED_TURSO_CONNECTION
+
+
+# SELECTs that failed with "no such column / no such table" can never work until
+# the schema changes. Several screens probe alternative column names (the first
+# guesses fail on purpose), and against a remote Turso DB every failed probe is
+# a wasted network round trip. Remember them and fail instantly instead.
+# Cleared whenever any ALTER / CREATE / DROP statement runs.
+_DEAD_SQL = {}
+
+
 class _TursoCursorWrapper:
     """
     Wraps a raw libsql cursor so fetchone()/fetchall()/fetchmany() return
@@ -160,9 +237,8 @@ class _TursoCursorWrapper:
     through to the underlying raw cursor.
     """
 
-    def __init__(self, raw_cursor, conn_wrapper=None):
+    def __init__(self, raw_cursor):
         self._raw_cursor = raw_cursor
-        self._conn_wrapper = conn_wrapper
 
     def _columns(self):
         desc = self._raw_cursor.description
@@ -170,62 +246,77 @@ class _TursoCursorWrapper:
 
     def execute(self, *args, **kwargs):
         # Serialized against every other statement in the app (see
-        # _CONNECTION_LOCK). The lock is only held for this one call.
-        read_only = _is_read_only_sql(args)
+        # _CONNECTION_LOCK): FastAPI runs sync routes in a thread pool, so
+        # without this, two concurrent requests could issue raw execute()
+        # calls against the same shared libsql connection at the same
+        # instant. The lock is only held for this one call, never across
+        # calls.
+        global _TXN_DIRTY
+        if args and isinstance(args[0], str) and args[0] in _DEAD_SQL:
+            _d = _DEAD_SQL[args[0]]
+            try:
+                _dead_exc = _d[0](_d[1])
+            except Exception:
+                _dead_exc = None
+            if _dead_exc is not None:
+                raise _dead_exc
         with _CONNECTION_LOCK:
             try:
                 self._raw_cursor.execute(*args, **kwargs)
             except Exception as exc:
-                # A genuine SQL-level error (missing column, constraint,
-                # syntax...) says nothing about the connection. Several
-                # routes deliberately rely on such errors (schema probing),
-                # so do NOT throw the shared connection away for them -
-                # that forced a full reconnect handshake every time.
                 if _is_sql_level_error(exc):
+                    try:
+                        _m = str(exc).lower()
+                        if args and isinstance(args[0], str) and _is_plain_select(args) and (
+                                "no such column" in _m or "no such table" in _m):
+                            _DEAD_SQL[args[0]] = (type(exc), str(exc))
+                    except Exception:
+                        pass
+                    # A normal SQL error (duplicate column, UNIQUE violation,
+                    # missing table ...). The connection itself is fine, so
+                    # keep it - dropping it forced a reconnect every time.
                     raise
-                # Looks like a stale/broken connection: drop it so the next
-                # get_db_connection() builds a fresh one.
+                # Real connection failure: never leave a broken connection
+                # cached for the next request.
+                was_dirty = _TXN_DIRTY
                 _reset_db_connection()
-                cw = self._conn_wrapper
-                # Transparent single retry, ONLY for plain reads and ONLY
-                # when no write is pending on the old connection (otherwise
-                # the retry would silently run on a connection that lost
-                # that uncommitted work). Writes are never retried.
-                if not (read_only and cw is not None and not getattr(cw, "_dirty", False)):
-                    raise
-                try:
-                    new_wrapper = _TursoConnectionWrapper(
-                        libsql.connect(database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
-                    )
-                    new_cursor = new_wrapper._raw_conn.cursor()
-                    new_cursor.execute(*args, **kwargs)
-                except Exception:
-                    _reset_db_connection()
-                    raise
-                global _CACHED_TURSO_CONNECTION
-                _CACHED_TURSO_CONNECTION = new_wrapper
-                self._raw_cursor = new_cursor
-                self._conn_wrapper = new_wrapper
-                logging.getLogger("uvicorn.error").warning(
-                    "DB read retried on a fresh connection after: %r", exc
-                )
-                return self
-            if not read_only and self._conn_wrapper is not None:
-                self._conn_wrapper._dirty = True
+                # Safe auto-retry: only a plain SELECT, and only if there was
+                # no uncommitted write on the dead connection (a retry on a
+                # new connection would otherwise silently lose that write).
+                # Writes are never re-issued (risk of executing twice).
+                if _is_plain_select(args) and not was_dirty:
+                    try:
+                        fresh = _install_new_connection()
+                        self._raw_cursor = fresh._raw_conn.cursor()
+                        self._raw_cursor.execute(*args, **kwargs)
+                        _touch_db_use()
+                        return self
+                    except Exception:
+                        _reset_db_connection()
+                        raise
+                raise
+            try:
+                if _DEAD_SQL and args and isinstance(args[0], str) and args[0].lstrip()[:5].upper() in ("ALTER", "CREAT", "DROP "):
+                    _DEAD_SQL.clear()
+            except Exception:
+                pass
+            if _is_write_sql(args):
+                _TXN_DIRTY = True
+            _touch_db_use()
         return self
 
     def executemany(self, *args, **kwargs):
+        global _TXN_DIRTY
         with _CONNECTION_LOCK:
             self._raw_cursor.executemany(*args, **kwargs)
-            if self._conn_wrapper is not None:
-                self._conn_wrapper._dirty = True
+            _TXN_DIRTY = True
         return self
 
     def executescript(self, *args, **kwargs):
+        global _TXN_DIRTY
         with _CONNECTION_LOCK:
             self._raw_cursor.executescript(*args, **kwargs)
-            if self._conn_wrapper is not None:
-                self._conn_wrapper._dirty = True
+            _TXN_DIRTY = True
         return self
 
     def fetchone(self):
@@ -270,10 +361,9 @@ class _TursoConnectionWrapper:
 
     def __init__(self, raw_conn):
         self._raw_conn = raw_conn
-        self._dirty = False  # True while uncommitted writes may be pending
 
     def cursor(self):
-        return _TursoCursorWrapper(self._raw_conn.cursor(), self)
+        return _TursoCursorWrapper(self._raw_conn.cursor())
 
     def execute(self, *args, **kwargs):
         return self.cursor().execute(*args, **kwargs)
@@ -297,37 +387,19 @@ class _TursoConnectionWrapper:
         # against every other statement/commit in the app so one thread's
         # commit can never fire in the middle of another thread's
         # not-yet-committed statements on the shared connection.
+        global _TXN_DIRTY
         with _CONNECTION_LOCK:
             self._raw_conn.commit()
-            self._dirty = False
+            _TXN_DIRTY = False
 
     def rollback(self):
+        global _TXN_DIRTY
         with _CONNECTION_LOCK:
             self._raw_conn.rollback()
-            self._dirty = False
+            _TXN_DIRTY = False
 
     def __getattr__(self, name):
         return getattr(self._raw_conn, name)
-
-
-def _is_read_only_sql(args) -> bool:
-    try:
-        s = str(args[0]).lstrip().upper()
-    except Exception:
-        return False
-    return s.startswith("SELECT") or s.startswith("PRAGMA TABLE_INFO")
-
-
-_SQL_ERROR_MARKERS = (
-    "sqlite failure", "no such table", "no such column", "syntax error",
-    "constraint failed", "unique constraint", "duplicate column",
-    "already exists", "datatype mismatch", "no such index",
-)
-
-
-def _is_sql_level_error(exc) -> bool:
-    msg = str(exc).lower()
-    return any(m in msg for m in _SQL_ERROR_MARKERS)
 
 
 def get_db_connection():
@@ -354,17 +426,26 @@ def get_db_connection():
     twice).
     """
     global _CACHED_TURSO_CONNECTION
+    # Long idle gap (typical on serverless): verify the cached connection with
+    # a cheap SELECT 1 so the first real query doesn't hit a dead connection.
+    if (_CACHED_TURSO_CONNECTION is not None and not _TXN_DIRTY
+            and (time.monotonic() - _LAST_DB_USE) > _DB_IDLE_PING_SECONDS):
+        with _CONNECTION_LOCK:
+            if _CACHED_TURSO_CONNECTION is not None and not _TXN_DIRTY:
+                try:
+                    _ping = _CACHED_TURSO_CONNECTION._raw_conn.cursor()
+                    _ping.execute("SELECT 1")
+                    _ping.fetchall()
+                    _touch_db_use()
+                except Exception:
+                    _reset_db_connection()
     if _CACHED_TURSO_CONNECTION is None:
         # Double-checked locking: FastAPI's sync `def` routes run in a
         # thread pool, so two requests can race to create the first
-        # connection on a cold start. The lock only guards creation - it
-        # is not held during actual query execution, so concurrent
-        # requests still run their queries in parallel once the shared
-        # connection exists.
+        # connection on a cold start.
         with _CONNECTION_LOCK:
             if _CACHED_TURSO_CONNECTION is None:
-                raw_conn = libsql.connect(database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
-                _CACHED_TURSO_CONNECTION = _TursoConnectionWrapper(raw_conn)
+                _install_new_connection()
     return _CACHED_TURSO_CONNECTION
 
 
@@ -372,8 +453,9 @@ def _reset_db_connection():
     """Drop the cached connection so the next get_db_connection() call
     creates a fresh one. Used when a query fails in a way that suggests
     the underlying connection itself has gone stale."""
-    global _CACHED_TURSO_CONNECTION
+    global _CACHED_TURSO_CONNECTION, _TXN_DIRTY
     _CACHED_TURSO_CONNECTION = None
+    _TXN_DIRTY = False
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -389,6 +471,11 @@ async def lifespan(app: FastAPI):
 SESSIONS = {}
 _SESSIONS_LOCK = threading.Lock()
 SESSION_TTL_SECONDS = 12 * 3600  # opportunistically pruned after 12h
+# Browser-cookie lifetime = idle timeout. Cookies are refreshed on every
+# authenticated request (see require_server_session), so an active user stays
+# logged in, while closing the browser and coming back after this many seconds
+# of inactivity requires a fresh login. Change the number to tune it.
+COOKIE_IDLE_SECONDS = 30 * 60
 _SESSION_SWEEP_COUNTER = 0
 
 # FAILED_LOGINS keyed by (client_ip, username) -> [first_failure_ts, count]
@@ -547,11 +634,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # mount below. FileResponse 404s cleanly if a file is ever missing,
 # instead of crashing the app - same defensive pattern used elsewhere
 # in this file for optional assets.
+# Medistar asset resolver: supports PNG/JPG/JPEG/WEBP/GIF/SVG assets in static/ or app root.
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg")
 _IMAGE_STEM_ALIASES = {
     "signature": ("mlt_signature", "mlt-signature", "mlt-sinature", "mlt_sinature", "signature"),
 }
-
 
 def _find_image_file(stem: str):
     """Looks in static/ first, then next to main.py, for stem.<any image ext>
@@ -569,7 +656,6 @@ def _find_image_file(stem: str):
                 if real and os.path.isfile(os.path.join(folder, real)):
                     return os.path.join(folder, real)
     return None
-
 
 def _root_image_response(filename: str):
     stem = os.path.splitext(filename)[0]
@@ -645,6 +731,7 @@ PERMISSIONS = {
     "manage_tests":  "Manage Tests",
     "manage_doctors":"Manage Doctors",
     "manage_centers":"Manage Centers",
+    "outsource":     "Out Lab (Outsourced Tests)",
     "reports":       "Reports & Analytics",
     "manage_users":  "Manage Users",
     "share_reports": "Share Reports",
@@ -683,6 +770,35 @@ DEFAULT_PRINT_SETTINGS = {
     "sig_margin_left_px": 0,
     "sig_margin_right_px": 0,
     "sig_img_height_px": 60,
+    "show_mlt_signature": 0,
+    "show_mlt_details": 0,
+    "mlt_name": "",
+    "mlt_designation": "Medical Laboratory Technologist (MLT)",
+    "mlt_reg_no": "",
+    # Test Category description / notes box on the report
+    "note_show": 1,
+    "note_margin_top_px": 10,
+    "note_margin_bottom_px": 0,
+    "note_margin_left_px": 0,
+    "note_margin_right_px": 0,
+    "note_padding_px": 0,
+    "note_line_height": 1.4,
+    "note_text_align": "left",
+    "note_bold": 0,
+    "note_border": 0,
+    "note_table_cell_padding_px": 3,
+    # Whole-report position (mm, + = down) and barcode size
+    "report_shift_y_mm": 0,
+    "report_shift_letterhead": 1,
+    "barcode_width_px": 220,
+    "barcode_height_px": 20,
+    "printed_on_shift_y_mm": 0,
+    "show_mlt_signature_normal": 1,
+    # Move individual report sections up / down (mm, + = down, - = up)
+    "patient_box_shift_y_mm": 0,
+    "test_title_shift_y_mm": 0,
+    "table_header_shift_y_mm": 0,
+    "table_rows_shift_y_mm": 0,
 }
 
 
@@ -705,7 +821,13 @@ def get_print_settings() -> dict:
                    show_printed_on,
                    fia_margin_top_px, fia_margin_bottom_px, fia_margin_left_px, fia_margin_right_px,
                    category_note_font_size,
-                   sig_margin_top_px, sig_margin_bottom_px, sig_margin_left_px, sig_margin_right_px, sig_img_height_px
+                   sig_margin_top_px, sig_margin_bottom_px, sig_margin_left_px, sig_margin_right_px, sig_img_height_px,
+                   show_mlt_signature, show_mlt_details, mlt_name, mlt_designation, mlt_reg_no,
+                   note_show, note_margin_top_px, note_margin_bottom_px, note_margin_left_px, note_margin_right_px,
+                   note_padding_px, note_line_height, note_text_align, note_bold, note_border, note_table_cell_padding_px,
+                   report_shift_y_mm, report_shift_letterhead, barcode_width_px, barcode_height_px,
+                   printed_on_shift_y_mm, show_mlt_signature_normal,
+                   patient_box_shift_y_mm, test_title_shift_y_mm, table_header_shift_y_mm, table_rows_shift_y_mm
             FROM system_print_settings WHERE id = 1
         """)
         row = cursor.fetchone()
@@ -726,6 +848,47 @@ def _clamp(value, lo, hi, default):
     except (TypeError, ValueError):
         return default
     return max(lo, min(hi, value))
+
+_PS_NUM_SPEC = {
+    # name: (lo, hi, kind)   kind: i=int, f=float, f1=float rounded to 1 decimal
+    "row_padding_px": (0, 15, "i"), "base_font_size_px": (7, 16, "i"), "header_font_size_px": (7, 16, "i"),
+    "line_height": (1.0, 2.0, "f"), "footer_gap_px": (0, 60, "i"), "page_side_margin_mm": (5, 30, "i"),
+    "patient_box_font_size_px": (7, 16, "i"), "patient_box_padding_px": (0, 15, "i"),
+    "mlt_signature_font_size_px": (6, 20, "i"), "mlt_details_font_size_px": (6, 20, "i"),
+    "fia_margin_top_px": (-50, 100, "i"), "fia_margin_bottom_px": (-50, 100, "i"),
+    "fia_margin_left_px": (-100, 100, "i"), "fia_margin_right_px": (-50, 100, "i"),
+    "category_note_font_size": (6, 20, "i"),
+    "sig_margin_top_px": (-400, 400, "i"), "sig_margin_bottom_px": (-50, 50, "i"),
+    "sig_margin_left_px": (-400, 400, "i"), "sig_margin_right_px": (-50, 50, "i"), "sig_img_height_px": (20, 1000, "i"),
+    "note_margin_top_px": (-30, 60, "i"), "note_margin_bottom_px": (-30, 60, "i"),
+    "note_margin_left_px": (-30, 60, "i"), "note_margin_right_px": (-30, 60, "i"),
+    "note_padding_px": (0, 20, "i"), "note_line_height": (1.0, 2.0, "f"), "note_table_cell_padding_px": (0, 10, "i"),
+    "report_shift_y_mm": (-30, 30, "f1"), "barcode_width_px": (80, 600, "i"), "barcode_height_px": (8, 60, "i"),
+    "printed_on_shift_y_mm": (-4, 40, "f1"),
+    "patient_box_shift_y_mm": (-30, 30, "f1"), "test_title_shift_y_mm": (-30, 30, "f1"),
+    "table_header_shift_y_mm": (-30, 30, "f1"), "table_rows_shift_y_mm": (-30, 30, "f1"),
+}
+_PS_BOOL_KEYS = ("default_letterhead", "show_printed_on", "show_mlt_signature", "show_mlt_details", "note_show",
+                 "note_bold", "note_border", "show_mlt_signature_normal")
+_PS_TEXT_KEYS = {"mlt_name": 80, "mlt_designation": 80, "mlt_reg_no": 60}
+
+
+def _ps_overrides_from_params(params) -> dict:
+    """Clamped print-settings values from a query string / form (same rules as the
+    save handler). Used only for the unsaved live preview on /print-settings."""
+    D = DEFAULT_PRINT_SETTINGS
+    out = {}
+    for k, (lo, hi, kind) in _PS_NUM_SPEC.items():
+        v = _clamp(params.get(k), lo, hi, D[k])
+        out[k] = int(v) if kind == "i" else (round(v, 1) if kind == "f1" else v)
+    for k in _PS_BOOL_KEYS:
+        out[k] = 1 if params.get(k) else 0
+    for k, n in _PS_TEXT_KEYS.items():
+        out[k] = str(params.get(k) or "").strip()[:n]
+    al = str(params.get("note_text_align") or "left").lower()
+    out["note_text_align"] = al if al in ("left", "center", "right", "justify") else "left"
+    return out
+
 
 # Roles that always bypass permission checks entirely, regardless of what
 # is (or isn't) stored in their `permissions` column.
@@ -995,13 +1158,12 @@ LOGOUT_SYNC_SCRIPT = """
         }
     });
 
-    // If the cookie has already disappeared (for example after logout in
-    // another tab), also protect the currently opened page on load.
-    if (!isLoginPage && !document.cookie.split("; ").some(function (c) {
-        return c.indexOf("username=") === 0 && c.substring(9) !== "";
-    })) {
-        forceLogout();
-    }
+    // NOTE: the old "username cookie missing -> force logout" check was
+    // removed. It caused false auto-logouts when browsers dropped the
+    // non-HttpOnly username cookie (especially mobile). The server-side
+    // require_server_session middleware now handles auth: if the session
+    // is invalid it redirects to /login on the next request. Cross-tab
+    // logout sync below still works via the storage event.
 })();
 </script>
 """
@@ -1164,7 +1326,24 @@ async def require_server_session(request: Request, call_next):
             )
         return RedirectResponse(url="/login", status_code=303)
 
-    return await call_next(request)
+    response = await call_next(request)
+    # Sliding idle timeout: push the cookie expiry forward on every
+    # authenticated request. Skipped if the route itself already set cookies.
+    try:
+        if not response.headers.getlist("set-cookie"):
+            for _ck in ("username", "role", "permissions", "session_token"):
+                _cv = request.cookies.get(_ck)
+                if _cv is None:
+                    continue
+                if _ck == "session_token":
+                    response.set_cookie(key=_ck, value=_cv, httponly=True,
+                                        samesite="strict", secure=False,
+                                        max_age=COOKIE_IDLE_SECONDS)
+                else:
+                    response.set_cookie(key=_ck, value=_cv, max_age=COOKIE_IDLE_SECONDS)
+    except Exception:
+        pass
+    return response
 
 
 # =============================================================
@@ -1221,7 +1400,8 @@ _SHELL_NAV = [
         ("results", "Test Results & Print", "fa-print", "/patients-dashboard", None, None),
         ("billing", "Billing", "fa-cash-register", "/billing", "cashier_billing", None),
         ("entry", "Result Entry", "fa-file-pen", "/select-patient", None, None),
-        ("cancel", "Cancel Bills", "fa-ban", "/patients-dashboard?tab=cancel_bills", None, "can_cancel_bills"),
+        ("cancel", "Bill & Test Management", "fa-sliders", "/patients-dashboard?tab=bill_test_management", None, "can_cancel_bills"),
+        ("outlab", "Out Lab", "fa-truck-medical", "/outsource", "outsource", None),
     ]),
     ("Analytics", [
         ("reports", "Reports & Analytics", "fa-chart-line", "/reports", "reports", "can_view_reports"),
@@ -1239,6 +1419,7 @@ _SHELL_NAV = [
     ]),
     ("Admin", [
         ("users", "Manage Users", "fa-user-gear", "/manage-users", "manage_users", "can_manage_users"),
+        ("maintenance", "Maintenance", "fa-screwdriver-wrench", "/maintenance", "__super_admin__", None),
     ]),
 ]
 
@@ -1246,7 +1427,7 @@ _SHELL_MATCH = [
     ("sales", ("/reports/sales-analytics",)),
     ("reports", ("/reports",)),
     ("results", ("/patients-dashboard", "/patient-results", "/patient-tests", "/test-entry")),
-    ("entry", ("/select-patient", "/add-test-entry", "/enter-results")),
+    ("entry", ("/select-patient", "/add-test-entry")),
     ("register", ("/add-patient",)),
     ("billing", ("/billing",)),
     ("share", ("/share-reports",)),
@@ -1255,8 +1436,10 @@ _SHELL_MATCH = [
     ("tests", ("/manage-tests", "/edit-test-category", "/manage-ranges", "/edit-parameter", "/load-standard-templates")),
     ("doctors", ("/manage-doctors",)),
     ("centers", ("/manage-centers",)),
+    ("outlab", ("/outsource",)),
     ("print", ("/print-settings",)),
     ("users", ("/manage-users", "/edit-user")),
+    ("maintenance", ("/maintenance",)),
     ("dashboard", ("/dashboard",)),
 ]
 
@@ -1348,6 +1531,11 @@ _SHELL_EXTRA_CSS = """
 .ms-brand{flex:0 1 auto;}
 html body.ms{overflow-x:hidden;}
 .ms-layout,.ms-main{min-width:0;}
+.ms-page-titlebar{display:flex;align-items:center;gap:10px;min-height:42px;margin:0 6px 14px;padding:0 20px;border-radius:10px;background:linear-gradient(100deg,#17499f 0%,#10449b 58%,#17499f 100%);color:#fff;box-shadow:0 2px 6px rgba(15,55,130,.14);font-size:15px;font-weight:700;letter-spacing:.4px;}
+.ms-page-titlebar>i:first-child{font-size:15px;flex:0 0 auto;}
+.ms-titlebar-rule{height:2px;flex:1;min-width:24px;margin-left:14px;border-radius:4px;background:rgba(255,255,255,.22);}
+.ms-crumb{margin:0 6px 16px !important;}
+@media(max-width:640px){.ms-page-titlebar{min-height:38px;margin:0 0 10px;padding:0 12px;border-radius:8px;font-size:13px;gap:8px}.ms-page-titlebar>i:first-child{font-size:14px}.ms-titlebar-rule{margin-left:4px}.ms-crumb{margin:0 0 12px !important}}
 .ms-mobile-only{display:none;}
 @media (max-width:1100px){.ms-brandtxt h1{font-size:19px;letter-spacing:.3px;}}
 @media (max-width:992px){
@@ -1397,13 +1585,9 @@ html body.ms{overflow-x:hidden;}
 .ms-crumb .sep{font-size:10px;opacity:.7;}
 .ms-crumb span{color:var(--text);font-weight:800;display:inline-flex;align-items:center;gap:8px;}
 .ms-crumb span i{color:var(--primary);}
-.ms-page-heading{display:flex;align-items:center;gap:13px;min-height:56px;padding:0 28px;margin:0 0 18px;background:linear-gradient(90deg,#16469a 0%,#0d47a1 100%);color:#fff;border-radius:15px;box-shadow:0 3px 8px rgba(13,71,161,.16);font-size:21px;font-weight:800;letter-spacing:.2px;white-space:nowrap;overflow:hidden;}
-.ms-page-heading>i{font-size:22px;flex:0 0 auto;}
-.ms-page-heading-line{height:3px;flex:1 1 auto;min-width:24px;margin-left:16px;background:rgba(255,255,255,.18);border-radius:4px;}
 .ms-page{color:#1e293b;overflow-x:auto;border-radius:16px;}
 [data-theme="dark"] .ms-page{background:#f4f7fb;padding:16px;border:1px solid var(--border);}
-html body.ms .ms-page > .header{display:none !important;}
-html body.ms .ms-page > .page-header,html body.ms .ms-page > .page-title,html body.ms .ms-page > .title-bar{display:none !important;}
+html body.ms .ms-page > .header{border-radius:12px;margin-bottom:16px;}
 @media (min-width:993px){
  html.ms-collapsed .ms-layout{grid-template-columns:78px minmax(0,1fr);}
  html.ms-collapsed .ms-sidebar{padding:14px 10px 20px;}
@@ -1426,6 +1610,24 @@ html body.ms .ms-page > .page-header,html body.ms .ms-page > .page-title,html bo
  .ms-page{background:#fff !important;padding:0 !important;border:0 !important;overflow:visible !important;}
 }
 """
+
+
+# Shared "standard" look applied to every page inside the shell: a slimmer
+# title bar plus light, low-specificity touches for plain (class-less)
+# tables and form controls. Pages that already style their own components
+# with classes or inline styles are left exactly as they are.
+_SHELL_SKIN_CSS = """
+.ms-page{--sk-head:var(--primary);}
+[data-theme="dark"] .ms-page{--sk-head:#0d47a1;}
+html body.ms .ms-page table:not([class]){width:100%;border-collapse:collapse;}
+html body.ms .ms-page table:not([class]) thead th,
+html body.ms .ms-page table:not([class]) tr:first-child > th{background:var(--sk-head);color:#fff;padding:10px 14px;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;text-align:left;border:0;}
+html body.ms .ms-page table:not([class]) td{padding:10px 14px;border-bottom:1px solid #e5ecf6;}
+html body.ms .ms-page :is(input,select,textarea):not([class]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=color]):not([type=range]):not([type=hidden]){border:1px solid #cbd5e1;border-radius:6px;font-family:inherit;}
+html body.ms .ms-page :is(input,select,textarea):not([class]):focus{border-color:var(--primary);outline:none;box-shadow:0 0 0 2px rgba(25,118,210,.22);}
+html body.ms .ms-page button:not([class]){border-radius:6px;font-family:inherit;}
+"""
+
 
 _SHELL_CORE_JS = """
 (function () {
@@ -1513,6 +1715,8 @@ def _shell_can(user: dict, perm, flag) -> bool:
     still happens inside every route - hiding a link is never security."""
     if perm is None and flag is None:
         return True
+    if perm == "__super_admin__":
+        return is_super_admin(user)   # primary admin account only
     if is_super_admin(user):
         return True
     if (user.get("role") or "").strip().lower() in FULL_ACCESS_ROLES:
@@ -1526,7 +1730,7 @@ def _shell_can(user: dict, perm, flag) -> bool:
 
 def _shell_active_key(path: str, query: str) -> str:
     q = query or ""
-    if path == "/patients-dashboard" and "tab=cancel_bills" in q:
+    if path == "/patients-dashboard" and ("tab=cancel_bills" in q or "tab=bill_test_management" in q):
         return "cancel"
     if path == "/reports" and "report_type=pricelist" in q:
         return "pricelist"
@@ -1560,6 +1764,8 @@ def _shell_header_html(user: dict) -> str:
         menu_links += '<a href="/manage-users"><i class="fa-solid fa-user-gear"></i> Manage Users</a>'
     if _shell_can(user, "print_settings", None):
         menu_links += '<a href="/print-settings"><i class="fa-solid fa-sliders"></i> Print Settings</a>'
+    if is_super_admin(user):
+        menu_links += '<a href="/maintenance"><i class="fa-solid fa-screwdriver-wrench"></i> Maintenance</a>'
     menu_links += '<a href="/logout"><i class="fa-solid fa-right-from-bracket"></i> Logout</a>'
 
     return f"""<header class="ms-header">
@@ -1573,7 +1779,7 @@ def _shell_header_html(user: dict) -> str:
   <div class="ms-hright">
     <form class="ms-search" action="/patients-dashboard" method="get" role="search">
       <i class="fa-solid fa-magnifying-glass"></i>
-      <input type="text" name="search" id="msGlobalSearch" placeholder="Search patient name or ref no..." autocomplete="off">
+      <input type="text" name="search" id="msGlobalSearch" placeholder="Search patient name, ref no or phone..." autocomplete="off">
       <kbd>/</kbd>
     </form>
     <div class="ms-clock">
@@ -1645,7 +1851,7 @@ def _shell_quick_actions_html(user: dict) -> str:
         ("green", "fa-sack-dollar", "Sales & Finance", "/reports/sales-analytics", "reports", "can_view_reports"),
         ("blue", "fa-share-nodes", "Share Reports", "/share-reports", "share_reports", None),
         ("orange", "fa-tags", "Test Price List", "/reports?report_type=pricelist", "reports", "can_view_reports"),
-        ("purple", "fa-ban", "Cancel Bills", "/patients-dashboard?tab=cancel_bills", None, "can_cancel_bills"),
+        ("purple", "fa-sliders", "Bill & Test Management", "/patients-dashboard?tab=bill_test_management", None, "can_cancel_bills"),
     ]
     out = []
     for color, icon, label, href, perm, flag in items:
@@ -1672,62 +1878,67 @@ def wrap_page_in_shell(page_html: str, user: dict, path: str, query: str):
     page_title = ""
     if title_m:
         page_title = html.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
-        page_title = re.sub(r"^Lab System\s*-\s*", "", page_title)
-        page_title = re.sub(r"\s*-\s*MEDISTAR MEDICAL LABORATORY.*$", "", page_title)
+        # Normalize legacy page titles before showing them in the shared blue
+        # title bar. Routes used different title formats and capitalization,
+        # which caused the laboratory brand to appear beside the page heading.
+        page_title = re.sub(r"^Lab System\s*[-|:]\s*", "", page_title, flags=re.I)
+        _lab_brand = r"MEDISTAR\s+LABORATORY"
+        page_title = re.sub(rf"^\s*{_lab_brand}\s*[-|:–—]\s*", "", page_title, flags=re.I)
+        page_title = re.sub(rf"\s*[-|:–—]\s*{_lab_brand}\s*$", "", page_title, flags=re.I)
+        page_title = re.sub(rf"\s*[|•]\s*{_lab_brand}\s*$", "", page_title, flags=re.I)
+        page_title = re.sub(r"\s+", " ", page_title).strip(" -|:–—")
+
+    # The price-list view shares /reports with the general analytics page.
+    # Give this query-specific view its own accurate shell heading.
+    if path == "/reports" and "report_type=pricelist" in query:
+        page_title = "Test Price List"
+
+    # These report pages are already titled by the shared blue title bar.
+    # Hide the legacy in-page blue header so each page has only one title box.
+    if path == "/reports" or path.startswith("/reports/") or path == "/reports/sales-analytics":
+        body_inner = (
+            '<style>.ms-page > .header.no-print{display:none !important;}</style>'
+            + body_inner
+        )
 
     # Remove every "Back to Dashboard" style link - the sidebar replaces them.
     body_inner = _RE_SHELL_DASH_LINK.sub("", body_inner)
 
+    # The shared shell already renders the page title in the blue title bar.
+    # Some legacy pages also render the same title as their first h1/h2/h3,
+    # which creates a duplicated, smaller heading immediately underneath.
+    # Remove only headings whose visible text exactly matches this page title;
+    # leave all other page content and headings untouched.
+    if page_title:
+        _duplicate_title = re.sub(r"\s+", " ", page_title).strip().casefold()
+        body_inner = re.sub(
+            r"<(h[1-3])\b([^>]*)>(.*?)</\1\s*>",
+            lambda m: "" if html.unescape(
+                re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", m.group(3)))
+            ).strip().casefold() == _duplicate_title else m.group(0),
+            body_inner,
+            flags=re.I | re.S,
+        )
+
     active = _shell_active_key(path, query)
     nav_item = _shell_nav_item(active)
     icon = nav_item[2] if nav_item else "fa-file-lines"
-    # Use the canonical menu label so every page heading is consistent,
-    # even when an older route has a different internal HTML <title>.
-    heading_label = nav_item[1] if nav_item else (page_title or "Page")
-    heading_label = html.escape(str(heading_label).strip())
-    # Some legacy menu pages already render their own boxed H1/H2 page title.
-    # Do not add a second shared title bar on those pages. Match only heading
-    # text (not ordinary section labels) so normal content headings remain.
-    existing_title_texts = []
-    for _heading_match in re.finditer(r'<h[12]\b[^>]*>(.*?)</h[12]>', body_inner, re.I | re.S):
-        _heading_text = html.unescape(re.sub(r'<[^>]+>', ' ', _heading_match.group(1)))
-        _heading_text = re.sub(r'\s+', ' ', _heading_text).strip()
-        if _heading_text:
-            existing_title_texts.append(_heading_text.casefold())
-    _target_heading = re.sub(r'\s+', ' ', html.unescape(heading_label)).strip().casefold()
-    def _heading_words(value):
-        return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip().split()
-
-    _target_words = _heading_words(_target_heading)
-    _page_title_normalized = re.sub(r"\s+", " ", page_title).strip().casefold()
-
-    # Remove the old plain H1/H2 page title when it represents this menu
-    # page (or its legacy HTML <title>). This avoids showing the same title
-    # twice while ensuring every sidebar page receives the common blue bar.
-    def _remove_replaced_page_title(match):
-        _old_text = html.unescape(re.sub(r"<[^>]+>", " ", match.group(1)))
-        _old_text = re.sub(r"\s+", " ", _old_text).strip().casefold()
-        _old_words = _heading_words(_old_text)
-        _matches_menu = bool(_target_words) and all(w in _old_words for w in _target_words)
-        _matches_document_title = bool(_page_title_normalized) and _old_text == _page_title_normalized
-        return "" if (_matches_menu or _matches_document_title) else match.group(0)
-
-    body_inner = re.sub(
-        r"<h[12]\b[^>]*>(.*?)</h[12]>",
-        _remove_replaced_page_title,
-        body_inner,
-        count=3,
-        flags=re.I | re.S,
+    crumb_title = html.escape(page_title or (nav_item[1] if nav_item else "Page"))
+    crumb = (
+        '<div class="ms-crumb"><a href="/dashboard"><i class="fa-solid fa-house"></i> Dashboard</a>'
+        '<i class="fa-solid fa-chevron-right sep"></i>'
+        f'<span><i class="fa-solid {icon}"></i> {crumb_title}</span></div>'
     )
-
-    # Always render one common heading for a recognized sidebar menu page.
-    # The visible text is the menu label only - no lab-name prefix.
-    page_heading = (
-        '<div class="ms-page-heading">'
-        f'<i class="fa-solid {icon}"></i>'
-        f'<span>{heading_label}</span>'
-        '<span class="ms-page-heading-line"></span>'
-        '</div>'
+    # Consistent screenshot-style page heading, without changing route content.
+    if path.startswith("/patient-results/") or path.startswith("/test-entry/"):
+        title_icon = "fa-print"
+        title_text = "TEST RESULTS & PRINT"
+    else:
+        title_icon = icon
+        title_text = (page_title or (nav_item[1] if nav_item else "LABORATORY SYSTEM")).upper()
+    page_titlebar = (
+        '<div class="ms-page-titlebar"><i class="fa-solid ' + title_icon + '"></i>'
+        '<span>' + html.escape(title_text) + '</span><i class="ms-titlebar-rule"></i></div>'
     )
 
     fa_link = ""
@@ -1738,12 +1949,12 @@ def wrap_page_in_shell(page_html: str, user: dict, path: str, query: str):
         '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
         + head_inner + fa_link + '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">'
-        + "<style>" + _SHELL_BASE_CSS + _SHELL_EXTRA_CSS + "</style>"
+        + "<style>" + _SHELL_BASE_CSS + _SHELL_EXTRA_CSS + _SHELL_SKIN_CSS + "</style>"
         + _SHELL_HEAD_SCRIPT
         + '</head><body class="ms ms-wrapped">'
         + _shell_header_html(user)
         + '<div class="ms-layout">' + _shell_sidebar_html(user, active)
-        + '<main class="ms-main">' + page_heading + '<div class="ms-page">' + body_inner + '</div></main></div>'
+        + '<main class="ms-main">' + page_titlebar + crumb + '<div class="ms-page">' + body_inner + '</div></main></div>'
         + "<script>" + _SHELL_CORE_JS + "</script><script>" + _SHELL_EXTRA_JS + "</script>"
         + "</body></html>"
     )
@@ -1752,8 +1963,37 @@ def wrap_page_in_shell(page_html: str, user: dict, path: str, query: str):
 @app.middleware("http")
 async def app_shell_middleware(request: Request, call_next):
     # Added AFTER every other middleware, so it is the outermost one and sees
-    # the finished response of every page.
-    response = await call_next(request)
+    # the finished response of every page. It also records request activity
+    # and uncaught exceptions for the primary administrator's Maintenance view.
+    _monitor_started = time.perf_counter()
+    _monitor_request_id = uuid.uuid4().hex[:20]
+    _monitor_error = None
+    _monitor_traceback = None
+    try:
+        response = await call_next(request)
+    except Exception as _monitor_exc:
+        _monitor_error = _monitor_exc
+        _monitor_traceback = traceback.format_exc()
+        try:
+            _record_system_activity(
+                request, _monitor_request_id, 500,
+                (time.perf_counter() - _monitor_started) * 1000.0,
+                error=_monitor_exc, traceback_text=_monitor_traceback,
+            )
+        except Exception:
+            pass
+        raise
+
+    try:
+        response.headers["X-Request-ID"] = _monitor_request_id
+        _record_system_activity(
+            request, _monitor_request_id, response.status_code,
+            (time.perf_counter() - _monitor_started) * 1000.0,
+        )
+    except Exception:
+        # Monitoring must never interrupt laboratory operations.
+        pass
+
     path = request.url.path
     if request.method != "GET" or response.status_code != 200:
         return response
@@ -1786,10 +2026,9 @@ async def app_shell_middleware(request: Request, call_next):
 
     new_response = StarletteResponse(content=out, status_code=response.status_code)
     new_response.raw_headers = [
-        (k, v) for (k, v) in response.raw_headers if k.lower() != b"content-length"
+        (k, v) for k, v in response.raw_headers if k.lower() != b"content-length"
     ] + [(b"content-length", str(len(out)).encode("ascii"))]
     return new_response
-
 
 
 # 2. Logout Route
@@ -1831,12 +2070,12 @@ def logout(request: Request):
 # -------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 def root():
-    return RedirectResponse(url="/login", status_code=303)
+    return RedirectResponse(url="/login", status_code=303, headers={"Cache-Control": "no-store"})
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(error: str = ""):
     error_html = (
-        f'<div class="err"><i class="fa-solid fa-circle-exclamation"></i> {html.escape(error)}</div>'
+        f'<div class="err"><svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v5M12 16v.01"/></svg> {html.escape(error)}</div>'
         if error else ""
     )
     page = """<!DOCTYPE html>
@@ -1845,7 +2084,6 @@ def login_page(error: str = ""):
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MEDISTAR MEDICAL LABORATORY - Login</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <script>
   (function () { try { var t = localStorage.getItem('lab_theme'); if (t && t !== 'light') document.documentElement.setAttribute('data-theme', t); } catch (e) {} })();
 </script>
@@ -1854,41 +2092,59 @@ def login_page(error: str = ""):
   [data-theme="dark"] { --a1:#0d1840; --a2:#111c44; --accent:#38bdf8; --accent-dark:#0ea5e9; --soft:#1b2a5e; --ov1:rgba(8,14,40,.90); --ov2:rgba(5,9,28,.94); --bgc:#050a1c; }
   [data-theme="emerald"] { --a1:#064e3b; --a2:#065f46; --accent:#065f46; --accent-dark:#044e3a; --soft:#d3f3e2; --ov1:rgba(4,60,45,.86); --ov2:rgba(3,38,30,.92); --bgc:#032a20; }
   * { box-sizing: border-box; }
+  .sv { width:1em; height:1em; flex:none; vertical-align:-.125em; }
+  @keyframes spin { to { transform:rotate(360deg); } }
   body { margin:0; min-height:100vh; display:flex; justify-content:center; align-items:center; padding:20px;
          font-family:'Segoe UI',system-ui,Roboto,sans-serif;
-         background-image: linear-gradient(135deg, var(--ov1), var(--ov2)), url('/bg-lab.png');
+         background-image: linear-gradient(135deg, var(--a1) 0%, var(--bgc) 70%);
+         background-color:var(--bgc);
          background-size:cover; background-position:center; background-repeat:no-repeat; background-attachment:fixed; background-color:var(--bgc); }
-  .login-card { width:100%; max-width:420px; background:#fff; border-radius:18px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,.35); }
-  .card-top { background:linear-gradient(90deg,var(--a1),var(--a2)); padding:22px 24px 18px; text-align:center; color:#fff; }
-  .login-logo { display:block; width:180px; height:180px; object-fit:contain; margin:0 auto 10px; background:#fff; border-radius:50%; padding:10px; }
-  .card-top h2 { margin:0; font-size:19px; font-weight:800; letter-spacing:.5px; }
+  /* Lab photo fades in AFTER the page is already usable (never blocks login). */
+  body::before { content:''; position:fixed; inset:0; z-index:-1; opacity:0; transition:opacity .6s ease;
+                 background:linear-gradient(135deg, var(--ov1), var(--ov2)), url('/bg-lab.png') center/cover no-repeat; }
+  body.bg-on::before { opacity:1; }
+  .login-card { position:relative; width:100%; max-width:410px; background:#fff; border-radius:18px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,.35); }
+  @keyframes cardIn { from { opacity:0; transform:translateY(14px) scale(.985); } to { opacity:1; transform:none; } }
+  @media (prefers-reduced-motion:reduce) { .login-card { animation:none; } }
+  .card-top { background:linear-gradient(90deg,var(--a1),var(--a2)); padding:18px 20px 14px; text-align:center; color:#fff; }
+  /* Logo sits in a rounded white panel that sizes itself to the logo's own
+     shape (wide, tall or square) - nothing is cropped by a circle any more. */
+  .logo-panel { display:flex; align-items:center; justify-content:center; width:100%; margin:0 auto 12px; padding:14px 18px; background:#fff; border-radius:16px; box-shadow:0 6px 18px rgba(0,0,0,.18), inset 0 0 0 1px rgba(15,59,143,.08); }
+  .login-logo { display:block; width:auto; height:auto; max-width:100%; max-height:165px; object-fit:contain; }
+  .card-top h2 { margin:0; font-size:17px; font-weight:800; letter-spacing:.5px; }
   .card-top p { margin:4px 0 0; font-size:12.5px; opacity:.9; }
-  .card-body { padding:26px 28px 28px; }
+  .card-body { padding:20px 24px 22px; }
   .card-body h3 { margin:0 0 4px; color:#12296b; font-size:18px; }
   [data-theme="emerald"] .card-body h3 { color:#064e3b; }
   .sub { margin:0 0 18px; color:#64748b; font-size:13px; }
-  .err { background:#fee2e2; color:#b91c1c; border:1px solid #fecaca; border-radius:10px; padding:10px 12px; font-size:13px; font-weight:600; margin-bottom:14px; }
-  .field { margin-bottom:14px; }
+  .err { display:flex; align-items:center; gap:8px; background:#fee2e2; color:#b91c1c; border:1px solid #fecaca; border-radius:10px; padding:10px 12px; font-size:13px; font-weight:600; margin-bottom:14px; }
+  .field { margin-bottom:11px; }
   .field label { display:block; font-size:12px; font-weight:700; color:#475569; margin-bottom:6px; }
   .input-wrap { position:relative; display:flex; align-items:center; }
-  .input-wrap > i.ic { position:absolute; left:14px; color:#94a3b8; font-size:14px; }
-  .input-wrap input { width:100%; height:46px; padding:0 44px 0 40px; border:1px solid #cbd5e1; border-radius:12px; font-size:14.5px; outline:none; background:#f8fafc; color:#0f172a; font-family:inherit; }
+  .input-wrap > .ic { position:absolute; left:14px; color:#94a3b8; font-size:15px; pointer-events:none; }
+  .input-wrap input { width:100%; height:42px; padding:0 44px 0 40px; border:1px solid #cbd5e1; border-radius:12px; font-size:14.5px; outline:none; background:#f8fafc; color:#0f172a; font-family:inherit; }
   .input-wrap input:focus { border-color:var(--accent); background:#fff; box-shadow:0 0 0 3px rgba(13,71,161,.14); }
   .eye { position:absolute; right:6px; width:36px; height:36px; border:0; background:transparent; color:#94a3b8; cursor:pointer; border-radius:8px; font-size:15px; }
   .eye:hover { color:var(--accent); background:var(--soft); }
-  .btn-login { width:100%; height:48px; margin-top:6px; border:0; border-radius:12px; cursor:pointer; font-size:15px; font-weight:800; color:#fff; font-family:inherit;
+  .btn-login { width:100%; height:44px; margin-top:4px; border:0; border-radius:12px; cursor:pointer; font-size:15px; font-weight:800; color:#fff; font-family:inherit;
                background:linear-gradient(90deg,var(--a1),var(--a2)); box-shadow:0 6px 16px rgba(13,71,161,.3); display:flex; align-items:center; justify-content:center; gap:8px; }
   [data-theme="dark"] .btn-login { color:#07122e; background:linear-gradient(90deg,#38bdf8,#0ea5e9); }
   .btn-login:hover { filter:brightness(1.08); }
   .btn-login:disabled { opacity:.75; cursor:wait; }
-  .foot { text-align:center; margin-top:16px; font-size:11.5px; color:#94a3b8; }
-  @media (max-width:420px) { .card-body { padding:22px 18px 22px; } .login-logo { width:140px; height:140px; } }
+  .caps { display:none; align-items:center; gap:6px; margin-top:6px; font-size:12px; font-weight:700; color:#b45309; }
+  .foot { text-align:center; margin-top:18px; }
+  .tagline { display:inline-flex; align-items:center; gap:8px; padding:9px 18px; border-radius:99px; font-size:13.5px; font-weight:800; letter-spacing:.4px; color:#fff;
+             background:linear-gradient(90deg,var(--a1),var(--a2)); box-shadow:0 5px 14px rgba(13,71,161,.3), inset 0 1px 0 rgba(255,255,255,.35); }
+  .tagline .sv { color:#fecaca; animation:beat 1.6s ease-in-out infinite; }
+  @keyframes beat { 0%,100% { transform:scale(1); } 50% { transform:scale(1.25); } }
+  @media (prefers-reduced-motion:reduce) { .tagline .sv { animation:none; } }
+  @media (max-width:420px) { .card-body { padding:22px 18px 22px; } .logo-panel { padding:10px 12px; } .login-logo { max-height:120px; } }
 </style>
 </head>
 <body>
   <div class="login-card">
     <div class="card-top">
-      <img src="/logo.png" alt="Medistar Medical Laboratory Logo" class="login-logo">
+      <div class="logo-panel"><img src="/logo.png" alt="Medistar Medical Laboratory Logo" class="login-logo" width="400" height="150" fetchpriority="high" decoding="async" onerror="this.parentNode.style.display='none'"></div>
       <h2>MEDISTAR MEDICAL LABORATORY</h2>
       <p>Patient &amp; Laboratory Report Management System</p>
     </div>
@@ -1899,34 +2155,46 @@ def login_page(error: str = ""):
       <form method="POST" action="/login" id="loginForm">
         <div class="field">
           <label for="u">Username</label>
-          <div class="input-wrap"><i class="fa-solid fa-user ic"></i>
-            <input type="text" id="u" name="username" required placeholder="Enter username" autocomplete="username" autofocus></div>
+          <div class="input-wrap"><svg class="sv ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/></svg>
+            <input type="text" id="u" name="username" required placeholder="Enter username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="text" autofocus></div>
         </div>
         <div class="field">
           <label for="p">Password</label>
-          <div class="input-wrap"><i class="fa-solid fa-lock ic"></i>
-            <input type="password" id="p" name="password" required placeholder="Enter password" autocomplete="current-password">
-            <button type="button" class="eye" id="eye" aria-label="Show or hide password"><i class="fa-regular fa-eye"></i></button></div>
+          <div class="input-wrap"><svg class="sv ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            <input type="password" id="p" name="password" required placeholder="Enter password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false">
+            <button type="button" class="eye" id="eye" aria-label="Show or hide password"><svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
+          <div class="caps" id="caps"><svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18v.01"/></svg> Caps Lock is on</div>
         </div>
-        <button type="submit" class="btn-login" id="loginBtn"><i class="fa-solid fa-right-to-bracket"></i> Login</button>
+        <button type="submit" class="btn-login" id="loginBtn"><svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5M15 12H3"/></svg> Login</button>
       </form>
-      <div class="foot">Better Care Through Accurate Results</div>
+      <div class="foot"><span class="tagline"><svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 5.6a5.5 5.5 0 0 0-7.8 0L12 6.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 22l8.8-8.6a5.5 5.5 0 0 0 0-7.8z"/></svg> Better Care Through Accurate Results</span></div>
     </div>
   </div>
 <script>
+  (function () { var im = new Image(); im.onload = function () { document.body.classList.add('bg-on'); }; im.src = '/bg-lab.png'; })();
+  var EYEON = '<svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>', EYEOFF = '<svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.1A9.9 9.9 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 4M6.5 6.5A17 17 0 0 0 2 12s4 7 10 7a9.6 9.6 0 0 0 4-.9"/></svg>';
   var eye = document.getElementById('eye'), pw = document.getElementById('p');
   eye.addEventListener('click', function () {
     var show = pw.type === 'password'; pw.type = show ? 'text' : 'password';
-    eye.innerHTML = '<i class="fa-regular ' + (show ? 'fa-eye-slash' : 'fa-eye') + '"></i>';
+    eye.innerHTML = show ? EYEOFF : EYEON;
   });
+  function capsCheck(e) {
+    try { document.getElementById('caps').style.display = (e.getModifierState && e.getModifierState('CapsLock')) ? 'flex' : 'none'; } catch (x) {}
+  }
+  pw.addEventListener('keydown', capsCheck); pw.addEventListener('keyup', capsCheck);
+  pw.addEventListener('blur', function () { document.getElementById('caps').style.display = 'none'; });
   document.getElementById('loginForm').addEventListener('submit', function () {
     var b = document.getElementById('loginBtn'); b.disabled = true;
-    b.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Signing in...';
+    b.innerHTML = '<svg class="sv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="animation:spin .8s linear infinite"><path d="M21 12a9 9 0 1 1-6.2-8.6"/></svg> Signing in...';
   });
 </script>
 </body>
 </html>"""
-    return page.replace("__ERROR__", error_html)
+    # Never let the browser / CDN show a stale copy of the login page.
+    return HTMLResponse(
+        page.replace("__ERROR__", error_html),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"},
+    )
 
 @app.post("/login")
 async def login_post(request: Request):
@@ -1936,8 +2204,12 @@ async def login_post(request: Request):
 
     # Additive login rate limiting: block (client_ip, username) after 5
     # failures within a 15-minute window.
-    client_ip = request.client.host if request.client else "unknown"
-    rl_key = (client_ip, username)
+    # Behind Vercel's proxy request.client.host can be a shared proxy address, so
+    # use the forwarded client IP; otherwise one customer's typos could lock out
+    # every device on the same connection.
+    _fwd = (request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip") or "").split(",")[0].strip()
+    client_ip = _fwd or (request.client.host if request.client else "unknown")
+    rl_key = (client_ip, username.lower())
     with _FAILED_LOGINS_LOCK:
         _rl_entry = FAILED_LOGINS.get(rl_key)
         if _rl_entry is not None:
@@ -1965,8 +2237,18 @@ async def login_post(request: Request):
         # Fetch by username ONLY, then verify the password in Python. The
         # old query compared the password directly in SQL, which only works
         # for plaintext storage and cannot support salted hashes.
-        cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+        # Exact match wins; otherwise match ignoring upper/lower case, because phone
+        # keyboards (e.g. Samsung) auto-capitalise the first letter of the username.
+        cursor.execute(
+            "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY (username = ?) DESC LIMIT 1",
+            (username, username),
+        )
         user = cursor.fetchone()
+        if user:
+            try:
+                username = (user["username"] or username).strip()
+            except Exception:
+                pass
 
         stored_password = ""
         if user:
@@ -2001,9 +2283,9 @@ async def login_post(request: Request):
             # හැමෝම Dashboard එකට යවනවා සහ Cookies සෙට් කරනවා
             resp = RedirectResponse(url="/dashboard", status_code=303)
             _now_ts = time.time()
-            resp.set_cookie(key="username", value=username, max_age=SESSION_TTL_SECONDS)
-            resp.set_cookie(key="role", value=user_role, max_age=SESSION_TTL_SECONDS)
-            resp.set_cookie(key="permissions", value=user_permissions, max_age=SESSION_TTL_SECONDS)
+            resp.set_cookie(key="username", value=username, max_age=COOKIE_IDLE_SECONDS)
+            resp.set_cookie(key="role", value=user_role, max_age=COOKIE_IDLE_SECONDS)
+            resp.set_cookie(key="permissions", value=user_permissions, max_age=COOKIE_IDLE_SECONDS)
             # Additive: clear rate-limit state and create a server-side
             # session. The three legacy cookies above are kept for backwards
             # compatibility with existing JS. The session is also persisted to
@@ -2031,7 +2313,7 @@ async def login_post(request: Request):
                 httponly=True,
                 samesite="strict",
                 secure=False,  # set secure=True under HTTPS
-                max_age=SESSION_TTL_SECONDS,
+                max_age=COOKIE_IDLE_SECONDS,  # idle timeout; refreshed on each request
             )
             return resp
 
@@ -2052,206 +2334,7 @@ async def login_post(request: Request):
     msg = "Invalid Username or Password!"
     return RedirectResponse(url=f"/login?error={msg}", status_code=303)
 
-# -------------------------------------------------------------
-# USER MANAGEMENT ROUTES (Add Users, View List & Delete)
-# -------------------------------------------------------------
-@app.post("/add-user")
-async def add_user(request: Request):
-    # Authorization verified against the database, not the cookie.
-    if not (user_can(request, "manage_users") or user_can(request, "can_manage_users")):
-        return render_locked_page("Manage Users")
-
-    form_data = await request.form()
-    username = form_data.get("username", "").strip()
-    password = form_data.get("password", "").strip()
-    role = form_data.get("role", "").strip()
-    selected_permissions = form_data.getlist("permissions")
-    permissions_str = ",".join(p for p in selected_permissions if p in PERMISSIONS)
-
-    # The protected admin username is reserved and can never be re-created
-    # or shadowed by a normal user row.
-    if username.strip().lower() == PROTECTED_ADMIN_USERNAME:
-        return RedirectResponse(url="/manage-users?error=reserved_username", status_code=303)
-
-    if username and password and role:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO users (username, password, role, permissions) VALUES (?, ?, ?, ?)",
-            (username, hash_password(password), role, permissions_str)
-        )
-        conn.commit()
-        conn.close()
-        
-    return RedirectResponse(url="/manage-users", status_code=303)
-
-
-@app.get("/edit-user/{user_id}", response_class=HTMLResponse)
-def edit_user_page(user_id: int, request: Request):
-    if not (user_can(request, "manage_users") or user_can(request, "can_manage_users")):
-        return render_locked_page("Manage Users")
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
-    u = cursor.fetchone()
-    conn.close()
-    if not u:
-        return HTMLResponse("<h3>User not found.</h3><a href='/manage-users'>Back</a>", status_code=404)
-
-    # The primary admin account is immutable through the UI.
-    try:
-        _target_username = (u["username"] or "").strip().lower()
-    except Exception:
-        _target_username = ""
-    if _target_username == PROTECTED_ADMIN_USERNAME:
-        return HTMLResponse(
-            "<h3>The primary administrator account cannot be edited.</h3><a href='/manage-users'>Back</a>",
-            status_code=403
-        )
-
-    u_role = (u["role"] if "role" in u.keys() and u["role"] else "MLT")
-    u_perms = set((u["permissions"] if "permissions" in u.keys() and u["permissions"] else "").split(","))
-
-    checkboxes_html = ""
-    for perm_key, perm_label in PERMISSIONS.items():
-        checked = "checked" if perm_key in u_perms else ""
-        checkboxes_html += f"""
-        <label style="display:flex; align-items:center; gap:8px; margin-bottom:8px; font-size:14px; font-weight:600;">
-            <input type="checkbox" name="permissions" value="{perm_key}" {checked}> {html.escape(perm_label)}
-        </label>
-        """
-
-    role_options = ""
-    for r in ["Owner", "MLT", "Phlebotomist"]:
-        selected = "selected" if r.lower() == u_role.lower() else ""
-        role_options += f'<option value="{r}" {selected}>{r}</option>'
-
-    return f"""
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <title>Edit User</title>
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }}
-            body {{ background: #f4f7fe; color: #1b2559; }}
-            .header {{ background: #0d47a1; color: white; padding: 14px 28px; }}
-            .container {{ padding: 25px; max-width: 500px; margin: auto; }}
-            .card {{ background: #fff; padding: 24px; border-radius: 14px; box-shadow: 0px 8px 24px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }}
-            .form-group {{ margin-bottom: 15px; }}
-            .form-group label {{ display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }}
-            .form-control {{ width: 100%; padding: 10px 14px; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 14px; }}
-            .submit-btn {{ background: #0d47a1; color: white; border: none; padding: 10px 20px; border-radius: 8px; font-weight: 700; cursor: pointer; }}
-        </style>
-    </head>
-    <body>
-        <div class="header"><h2><i class="fa-solid fa-user-pen"></i> Edit User: {html.escape(u["username"])}</h2></div>
-        <div class="container">
-            <div class="card">
-                <form action="/edit-user/{user_id}" method="POST">
-                    <div class="form-group">
-                        <label>Role</label>
-                        <select name="role" class="form-control">
-                            {role_options}
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Permissions (ignored if role is Owner - Owner always has full access)</label>
-                        {checkboxes_html}
-                    </div>
-                    <button type="submit" class="submit-btn"><i class="fa-solid fa-check"></i> Save Changes</button>
-                    <a href="/manage-users" style="margin-left:12px;">Cancel</a>
-                </form>
-            </div>
-        </div>
-    </body>
-    </html>
-    """
-
-
-@app.post("/edit-user/{user_id}")
-async def edit_user_post(user_id: int, request: Request):
-    if not (user_can(request, "manage_users") or user_can(request, "can_manage_users")):
-        return render_locked_page("Manage Users")
-
-    form_data = await request.form()
-    role = form_data.get("role", "").strip()
-    selected_permissions = form_data.getlist("permissions")
-    permissions_str = ",".join(p for p in selected_permissions if p in PERMISSIONS)
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    # Re-check the target server-side: the user_id comes straight from the
-    # URL, so the protected-admin guard must run here too, not only on the
-    # GET page that renders the form.
-    cursor.execute("SELECT username FROM users WHERE id = ?", (user_id,))
-    target = cursor.fetchone()
-    if not target:
-        conn.close()
-        return HTMLResponse("<h3>User not found.</h3><a href='/manage-users'>Back</a>", status_code=404)
-
-    try:
-        target_username = (target["username"] or "").strip().lower()
-    except Exception:
-        target_username = ""
-    if target_username == PROTECTED_ADMIN_USERNAME:
-        conn.close()
-        return HTMLResponse(
-            "<h3>The primary administrator account cannot be modified.</h3><a href='/manage-users'>Back</a>",
-            status_code=403
-        )
-
-    cursor.execute("UPDATE users SET role = ?, permissions = ? WHERE id = ?", (role, permissions_str, user_id))
-    conn.commit()
-    conn.close()
-    return RedirectResponse(url="/manage-users", status_code=303)
-
-
-@app.get("/delete-user/{user_id}")
-def delete_user(user_id: int, request: Request):
-    """Delete a user account.
-
-    Previously this route had NO authorization check of any kind - any
-    visitor who knew the URL could delete any account, including the
-    administrator, locking everyone out of the system. It now requires a
-    database-verified manage-users permission and refuses to delete either
-    the protected admin account or the caller's own account.
-    """
-    if not (user_can(request, "manage_users") or user_can(request, "can_manage_users")):
-        return render_locked_page("Manage Users")
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT username FROM users WHERE id = ?", (user_id,))
-    target = cursor.fetchone()
-    if not target:
-        conn.close()
-        return RedirectResponse(url="/manage-users?error=user_not_found", status_code=303)
-
-    try:
-        target_username = (target["username"] or "").strip()
-    except Exception:
-        target_username = ""
-
-    # 1. Never delete the primary administrator.
-    if target_username.strip().lower() == PROTECTED_ADMIN_USERNAME:
-        conn.close()
-        return RedirectResponse(url="/manage-users?error=cannot_delete_admin", status_code=303)
-
-    # 2. Never let a user delete the account they are logged in as.
-    current_username = (request.cookies.get("username", "") or "").strip()
-    if current_username and target_username.strip().lower() == current_username.strip().lower():
-        conn.close()
-        return RedirectResponse(url="/manage-users?error=cannot_delete_self", status_code=303)
-
-    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    conn.commit()
-    conn.close()
-    return RedirectResponse(url="/manage-users?msg=user_deleted", status_code=303)
+# (User management routes live in the rebuilt block further below: /manage-users, /add-user, /edit-user, /change-user-password, /delete-user)
 
 # -----------------------------
 # HELPER FUNCTIONS
@@ -2325,7 +2408,31 @@ def format_age_components(age_years, age_months, age_days) -> str:
 
 
 CULTURE_TEST_MARKERS = ("culture", "abst", "sensitivity", "c/s", "c & s")
-ABST_SECTION_MARKERS = ("abst", "antibiotic", "sensitivity", "sensitivities", "susceptibility")
+ABST_SECTION_MARKERS = ("abst", "antibiotic", "sensitivity", "sensitivities", "susceptibility", "sensitive", "resistant")
+# Stricter markers, used only to decide whether to SHOW the "Hide ABST" tick
+# box for a test (so e.g. "High Sensitivity CRP" never gets one).
+ABST_STRONG_MARKERS = ("abst", "antibiotic")
+
+# Small script dropped inside a result-entry form: typing "No growth" in any
+# result box ticks "Hide ABST" automatically (the operator can still untick).
+ABST_AUTO_TICK_JS = r"""
+<script>
+(function(){
+  var s = document.currentScript; if (!s) return;
+  var form = s.closest('form'); if (!form) return;
+  var box = form.querySelector('input[type=checkbox][name^="hide_abst"]');
+  if (!box || box.disabled) return;
+  var touched = false;
+  box.addEventListener('change', function(){ touched = true; });
+  var re = /no\s*growth|nil\s*growth|no\s*organisms?|sterile/i;
+  form.addEventListener('input', function(e){
+    var t = e.target;
+    if (touched || !t || t.type !== 'text') return;
+    if (re.test(t.value || '')) box.checked = true;
+  });
+})();
+</script>
+"""
 
 
 def test_is_culture(test_name) -> bool:
@@ -2343,6 +2450,98 @@ def is_abst_section_marker(param_name) -> bool:
     if not name:
         return False
     return any(marker in name for marker in ABST_SECTION_MARKERS)
+
+
+def test_has_abst_params(cursor, test_id) -> bool:
+    """True when the test's parameter list contains an ABST / Antibiotic
+    heading row, even if the test name itself has no 'culture' keyword."""
+    for tbl in ("test_parameters", "parameters", "sub_tests", "test_fields"):
+        for col in ("parameter_name", "name", "param_name"):
+            try:
+                cursor.execute(f"SELECT {col} FROM {tbl} WHERE test_id = ?", (test_id,))
+                rows = cursor.fetchall()
+            except Exception:
+                continue
+            if rows:
+                return any(
+                    any(m in str(r[0] or "").lower() for m in ABST_STRONG_MARKERS)
+                    for r in rows
+                )
+    return False
+
+
+def normalize_wa_phone(raw) -> str:
+    """Patient phone -> international digits for WhatsApp (Sri Lanka default)."""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if not digits:
+        return ""
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("94") and len(digits) == 11:
+        return digits
+    if digits.startswith("0") and len(digits) == 10:
+        return "94" + digits[1:]
+    if len(digits) == 9:
+        return "94" + digits
+    return digits
+
+
+# Reference number prefix (KOL-0001). Another lab can change it with the
+# REF_PREFIX environment variable, without touching the code.
+REF_PREFIX = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("REF_PREFIX", "MED")).upper() or "KOL"
+
+
+_PHONE_SQL = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE({c},''),' ',''),'-',''),'+',''),'(',''),')','')"
+
+
+def _phone_key(raw):
+    """Digits of a phone-like text for matching. Full numbers are reduced to their
+    last 9 digits so 0771234567, 077 123 4567, +94771234567 and 94771234567 all
+    match each other. Returns '' when the text is not phone-like."""
+    t = str(raw or "").strip()
+    if not t or not re.fullmatch(r"[\d\s+\-()]+", t):
+        return ""
+    d = re.sub(r"\D", "", t)
+    if len(d) < 3:
+        return ""
+    return d[-9:] if len(d) >= 9 else d
+
+
+def _phone_sql_clause(col, raw):
+    """(' OR <normalised phone col> LIKE ?', '%key%') or ('', None)."""
+    k = _phone_key(raw)
+    if not k:
+        return "", None
+    return " OR " + _PHONE_SQL.format(c=col) + " LIKE ?", "%" + k + "%"
+
+
+def _ref_id(text):
+    """Patient id when the text is a reference number (KOL-0004, PRI-0004, optionally
+    followed by '|...' from a barcode scanner); otherwise None."""
+    m_ = re.match(r"^(?:PRI|%s)-0*(\d+)(?:\||$)" % re.escape(REF_PREFIX), str(text or "").strip(), re.I)
+    return int(m_.group(1)) if m_ else None
+
+
+def _norm_scan(text) -> str:
+    """Search text from a barcode scanner ('KOL-0004|Mr. X|34Y|...') -> '4'
+    (the patient id). Old PRI- references still work. Anything else is
+    returned unchanged (stripped)."""
+    t = str(text or "").strip()
+    m_ = re.match(r"^(?:PRI|%s)-0*(\d+)(?:\||$)" % re.escape(REF_PREFIX), t, re.I)
+    return m_.group(1) if m_ else t
+
+
+def _public_base_url(request: Request) -> str:
+    # Optional: set PUBLIC_BASE_URL (e.g. https://reports.mylab.lk) in the host's
+    # environment so QR codes / WhatsApp links always use the lab's real public
+    # address, whatever address the staff happened to open the system from.
+    _fixed = (os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if _fixed.startswith(("http://", "https://")):
+        return _fixed
+    base = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto", "").lower() == "https" and base.startswith("http://"):
+        base = "https://" + base[len("http://"):]
+    return base
 
 
 def clean_display_range(ref_range, unit):
@@ -2486,7 +2685,83 @@ def patient_age_to_days(patient_row) -> int:
     if years==0 and months==0 and days==0: years=get_int("age")
     return age_parts_to_days(years, months, days)
 
-def select_best_ref_range(cursor, param_id: int, patient_gender: str, age_days: int):
+def _in_chunks(ids, n=400):
+    ids = [int(i) for i in ids if i is not None]
+    for i in range(0, len(ids), n):
+        yield ids[i:i + n]
+
+
+def _prefetch_ref_ranges(cursor, param_ids):
+    """{param_id: [rows]} for many parameters in ONE query per chunk (instead of
+    one query per parameter). Returns None on any problem -> callers fall back
+    to the normal per-parameter queries."""
+    try:
+        out = {}
+        for ch in _in_chunks(param_ids):
+            cursor.execute(
+                "SELECT param_id, id, gender, age_from_days, age_to_days, low, high FROM param_ref_ranges "
+                "WHERE param_id IN (%s)" % ",".join("?" * len(ch)), tuple(ch))
+            for r in cursor.fetchall():
+                out.setdefault(r["param_id"], []).append(r)
+        return out
+    except Exception:
+        return None
+
+
+def _prefetch_param_results(cursor, patient_id, test_id):
+    """{parameter_id: row(result_value, is_bold)} for one patient+test in ONE query."""
+    try:
+        cursor.execute(
+            "SELECT parameter_id, result_value, COALESCE(is_bold, 0) AS is_bold FROM patient_parameter_results "
+            "WHERE patient_id = ? AND test_id = ?", (patient_id, test_id))
+        out = {}
+        for r in cursor.fetchall():
+            out.setdefault(r["parameter_id"], r)
+        return out
+    except Exception:
+        return None
+
+
+def _prefetch_tp_info(cursor, param_ids):
+    """{id: row(u, r, b)} unit / template range / default bold for many parameters."""
+    try:
+        out = {}
+        for ch in _in_chunks(param_ids):
+            cursor.execute(
+                "SELECT id, COALESCE(unit,'') AS u, COALESCE(ref_range,'') AS r, COALESCE(is_bold, 0) AS b "
+                "FROM test_parameters WHERE id IN (%s)" % ",".join("?" * len(ch)), tuple(ch))
+            for r in cursor.fetchall():
+                out[r["id"]] = r
+        return out
+    except Exception:
+        return None
+
+
+def select_best_ref_range(cursor, param_id: int, patient_gender: str, age_days: int, prefetched=None):
+    if prefetched is not None:
+        # Same filter as the SQL below, applied in Python on rows loaded once.
+        try:
+            gender = normalize_patient_gender(patient_gender); age_i = max(0, int(age_days or 0))
+            gl = gender.lower(); rows = []
+            for r in prefetched.get(param_id, []):
+                af = 0 if r["age_from_days"] is None else r["age_from_days"]
+                at = 73000 if r["age_to_days"] is None else r["age_to_days"]
+                if af <= age_i and at >= age_i:
+                    g_both = str(r["gender"] if r["gender"] is not None else "Both").strip().lower()
+                    g_own = str(r["gender"] if r["gender"] is not None else "").strip().lower()
+                    if g_both == "both" or g_own == gl:
+                        rows.append(r)
+            if not rows:
+                return None
+            def key(r):
+                rg = normalize_patient_gender(r["gender"]); exact = 0 if gender and rg == gender else 1
+                width = max(0, int(r["age_to_days"]) - int(r["age_from_days"]))
+                center = (int(r["age_from_days"]) + int(r["age_to_days"])) / 2
+                return (exact, width, abs(center - age_i), r["id"])
+            best = sorted(rows, key=key)[0]
+            return bounds_to_ref_text(best["low"], best["high"])
+        except Exception:
+            pass  # anything unexpected -> use the original per-parameter query below
     try:
         gender=normalize_patient_gender(patient_gender); age_days=max(0,int(age_days or 0))
         cursor.execute("""SELECT id, gender, age_from_days, age_to_days, low, high FROM param_ref_ranges
@@ -2504,125 +2779,6 @@ def select_best_ref_range(cursor, param_id: int, patient_gender: str, age_days: 
     best=sorted(rows,key=key)[0]
     return bounds_to_ref_text(best["low"],best["high"])
 
-_REF_FALLBACK = object()
-_QR_LOCAL_WARNED = False
-
-
-def _local_qr_data_uri(text: str):
-    """Vector QR as an inline data URI - no network call at render/PDF time.
-    Returns None if the 'segno' package is missing, so the caller falls back
-    to the previous external QR service (nothing breaks)."""
-    try:
-        import segno
-        import io
-        qr = segno.make(text, error="m", micro=False)
-        buf = io.BytesIO()
-        qr.save(buf, kind="svg", scale=4, border=1, dark="#000000", light="#ffffff", xmldecl=False)
-        svg = buf.getvalue().decode("utf-8")
-        # Add a viewBox so the image scales cleanly to whatever size the
-        # report CSS gives it (the print CSS shrinks it to 75px).
-        m = re.search(r"width='(\d+)' height='(\d+)'", svg)
-        if m and "viewBox" not in svg:
-            svg = svg.replace("<svg ", f"<svg viewBox='0 0 {m.group(1)} {m.group(2)}' ", 1)
-        return "data:image/svg+xml;charset=utf-8," + quote(svg, safe="")
-    except Exception:
-        global _QR_LOCAL_WARNED
-        if not _QR_LOCAL_WARNED:
-            _QR_LOCAL_WARNED = True
-            logging.getLogger("uvicorn.error").warning(
-                "Local QR generation unavailable (is 'segno' in requirements.txt?) - using external QR service", exc_info=True)
-        return None
-
-
-def select_best_ref_range_batch(cursor, param_ids, patient_gender: str, age_days: int):
-    """Same selection logic as select_best_ref_range(), but for many
-    parameters in ONE query. Returns {param_id: ref_text_or_None}. A param
-    that could not be computed maps to _REF_FALLBACK so the caller can use
-    the original per-parameter function for it. Returns None if the batch
-    query itself failed (caller then uses the original path for all)."""
-    ids = []
-    for x in param_ids:
-        try:
-            ids.append(int(x))
-        except (TypeError, ValueError):
-            pass
-    ids = sorted(set(ids))
-    out = {i: None for i in ids}
-    if not ids:
-        return out
-    try:
-        gender = normalize_patient_gender(patient_gender)
-        age_days = max(0, int(age_days or 0))
-        grouped = {}
-        for start in range(0, len(ids), 400):
-            chunk = ids[start:start + 400]
-            marks = ",".join("?" for _ in chunk)
-            cursor.execute(
-                f"""SELECT id, param_id, gender, age_from_days, age_to_days, low, high FROM param_ref_ranges
-                WHERE param_id IN ({marks}) AND COALESCE(age_from_days,0)<=? AND COALESCE(age_to_days,73000)>=?
-                AND (LOWER(TRIM(COALESCE(gender,'Both')))= 'both' OR LOWER(TRIM(COALESCE(gender,'')))=?)""",
-                tuple(chunk) + (age_days, age_days, gender.lower()),
-            )
-            for r in cursor.fetchall():
-                grouped.setdefault(int(r["param_id"]), []).append(r)
-    except Exception:
-        return None
-
-    def key(r):
-        rg = normalize_patient_gender(r["gender"]); exact = 0 if gender and rg == gender else 1
-        width = max(0, int(r["age_to_days"]) - int(r["age_from_days"]))
-        center = (int(r["age_from_days"]) + int(r["age_to_days"])) / 2
-        return (exact, width, abs(center - age_days), r["id"])
-
-    for pid, rows in grouped.items():
-        try:
-            best = sorted(rows, key=key)[0]
-            out[pid] = bounds_to_ref_text(best["low"], best["high"])
-        except Exception:
-            out[pid] = _REF_FALLBACK
-    return out
-
-
-def _prefetch_param_results(cursor, patient_id, test_id):
-    """All saved results of one patient/test in ONE query:
-    {parameter_id: row}. First row per parameter wins (same as the old
-    per-parameter LIMIT 1). Returns None on any problem so the caller keeps
-    the original per-parameter queries."""
-    try:
-        cursor.execute(
-            "SELECT parameter_id, result_value, COALESCE(is_bold,0) AS is_bold FROM patient_parameter_results WHERE patient_id=? AND test_id=?",
-            (patient_id, test_id),
-        )
-        out = {}
-        for r in cursor.fetchall():
-            try:
-                k = int(r["parameter_id"])
-            except (TypeError, ValueError):
-                k = r["parameter_id"]
-            out.setdefault(k, r)
-        return out
-    except Exception:
-        return None
-
-
-_TABLE_COLS_CACHE = {}
-
-
-def _cached_table_cols(cursor, tbl):
-    """PRAGMA table_info(tbl) column names, cached for 5 minutes. Only
-    cached when the table already has display_order, so a column added
-    later is never hidden behind a stale cache."""
-    now = time.time()
-    hit = _TABLE_COLS_CACHE.get(tbl)
-    if hit and now - hit[0] < 300:
-        return list(hit[1])
-    cursor.execute(f"PRAGMA table_info({tbl});")
-    cols = [c[1] for c in cursor.fetchall()]
-    if cols and "display_order" in cols:
-        _TABLE_COLS_CACHE[tbl] = (now, list(cols))
-    return cols
-
-
 def parse_optional_float(x: str):
     if x is None:
         return None
@@ -2635,6 +2791,94 @@ def parse_optional_float(x: str):
 # -------------------------------------------------------------
 # DATABASE INITIALIZATION (ටේබල්ස් මැකීයාමෙන් තොරව සුරක්ෂිතව සෑදීම)
 # -------------------------------------------------------------
+# -------------------------------------------------------------
+# Standard Department / Specimen lists
+# Departments and specimens used to be free text on every test, so
+# "Haematology" / "Hematology" / "haematology " became separate entries.
+# They now come from a managed list (test_lookups). tests.department and
+# tests.specimen stay plain text, so reports, price lists and old data keep
+# working exactly as before.
+# -------------------------------------------------------------
+_LOOKUP_KINDS = {"department": "Department", "specimen": "Specimen"}
+_LOOKUP_ALIASES = {"department": {"hematology": "Haematology"}, "specimen": {}}
+
+
+def _lk_norm(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _lk_ensure_table(cursor):
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS test_lookups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            code TEXT DEFAULT '',
+            sort_order INTEGER DEFAULT 0,
+            UNIQUE(kind, name COLLATE NOCASE)
+        )
+    """)
+
+
+def _lk_canon(cursor, kind, value, create=True) -> str:
+    """The standard spelling for a typed/stored value (adds it to the list if new)."""
+    n = _lk_norm(value)
+    if not n:
+        return ""
+    n = _LOOKUP_ALIASES.get(kind, {}).get(n.lower(), n)
+    cursor.execute("SELECT name FROM test_lookups WHERE kind = ? AND name = ? COLLATE NOCASE", (kind, n))
+    row = cursor.fetchone()
+    if row:
+        return row[0]
+    if create:
+        cursor.execute("INSERT INTO test_lookups (kind, name) VALUES (?, ?)", (kind, n))
+    return n
+
+
+def _lk_resolve(cursor, kind, chosen, new_text) -> str:
+    """Value for a form that has a dropdown + an '+ Add new' text box."""
+    chosen = str(chosen or "").strip()
+    new_text = _lk_norm(new_text)
+    if chosen == "__new__" or (not chosen and new_text):
+        return _lk_canon(cursor, kind, new_text)
+    return _lk_canon(cursor, kind, chosen)
+
+
+def _lk_sync(cursor):
+    """Make tests.department / tests.specimen match the standard list
+    (case, spaces, Hematology->Haematology) and add anything missing to the list."""
+    _lk_ensure_table(cursor)
+    for kind in _LOOKUP_KINDS:
+        cursor.execute(
+            f"SELECT {kind}, COUNT(*) FROM tests WHERE {kind} IS NOT NULL AND TRIM({kind}) != '' GROUP BY {kind}")
+        for raw, _n in cursor.fetchall():
+            canon = _lk_canon(cursor, kind, raw)
+            if canon and canon != raw:
+                cursor.execute(f"UPDATE tests SET {kind} = ? WHERE {kind} = ?", (canon, raw))
+
+
+def _lk_select_html(cursor, kind, current, field_name) -> str:
+    """Dropdown of the standard list + '+ Add new...' (shows a text box)."""
+    cursor.execute("SELECT name FROM test_lookups WHERE kind = ? ORDER BY sort_order, LOWER(name)", (kind,))
+    names = [r[0] for r in cursor.fetchall()]
+    cur = _lk_canon(cursor, kind, current, create=False)
+    if cur and cur not in names:
+        names.append(cur)
+    label = _LOOKUP_KINDS.get(kind, kind).lower()
+    opts = f'<option value="">-- Select {html.escape(label)} --</option>'
+    for n in names:
+        opts += f'<option value="{html.escape(n, quote=True)}"{" selected" if n == cur else ""}>{html.escape(n)}</option>'
+    opts += '<option value="__new__">+ Add new ' + html.escape(label) + '...</option>'
+    return (
+        '<div style="flex:1; min-width:0;">'
+        f'<select name="{field_name}" style="width:100%;" onchange="var i=this.parentNode.querySelector(\'.lk-new\');'
+        f'i.style.display=(this.value===\'__new__\')?\'block\':\'none\';if(this.value===\'__new__\')i.focus();">{opts}</select>'
+        f'<input type="text" name="{field_name}_new" class="lk-new" placeholder="New {html.escape(label)} name" '
+        'style="display:none; width:100%; margin-top:6px;" autocomplete="off">'
+        '</div>'
+    )
+
+
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2998,6 +3242,49 @@ def init_db():
         conn.commit()
     except sqlite3.OperationalError:
         pass
+    # MLT signature / details visibility + editable name, designation, reg no.
+    for _col_sql in (
+        "ALTER TABLE system_print_settings ADD COLUMN show_mlt_signature INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN show_mlt_details INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN mlt_name TEXT DEFAULT ''",
+        "ALTER TABLE system_print_settings ADD COLUMN mlt_designation TEXT DEFAULT 'Medical Laboratory Technologist (MLT)'",
+        "ALTER TABLE system_print_settings ADD COLUMN mlt_reg_no TEXT DEFAULT ''",
+    ):
+        try:
+            cursor.execute(_col_sql)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
+    # Description / notes box settings.
+    for _col_sql in (
+        "ALTER TABLE system_print_settings ADD COLUMN note_show INTEGER DEFAULT 1",
+        "ALTER TABLE system_print_settings ADD COLUMN note_margin_top_px INTEGER DEFAULT 10",
+        "ALTER TABLE system_print_settings ADD COLUMN note_margin_bottom_px INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_margin_left_px INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_margin_right_px INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_padding_px INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_line_height REAL DEFAULT 1.4",
+        "ALTER TABLE system_print_settings ADD COLUMN note_text_align TEXT DEFAULT 'left'",
+        "ALTER TABLE system_print_settings ADD COLUMN note_bold INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_border INTEGER DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN note_table_cell_padding_px INTEGER DEFAULT 3",
+        "ALTER TABLE system_print_settings ADD COLUMN report_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN report_shift_letterhead INTEGER DEFAULT 1",
+        "ALTER TABLE system_print_settings ADD COLUMN barcode_width_px INTEGER DEFAULT 220",
+        "ALTER TABLE system_print_settings ADD COLUMN barcode_height_px INTEGER DEFAULT 20",
+        "ALTER TABLE system_print_settings ADD COLUMN printed_on_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN show_mlt_signature_normal INTEGER DEFAULT 1",
+        "ALTER TABLE system_print_settings ADD COLUMN patient_box_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN test_title_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN table_header_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN table_rows_shift_y_mm REAL DEFAULT 0",
+    ):
+        try:
+            cursor.execute(_col_sql)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     try:
         cursor.execute("ALTER TABLE tests ADD COLUMN show_fia_graph INTEGER DEFAULT 0")
@@ -3160,6 +3447,41 @@ def init_db():
 
     _ensure_package_tables(cursor)
     _ensure_billing_tables(cursor)
+    try:
+        _ensure_outsource_tables(cursor)
+    except Exception as exc:
+        print("outsource tables skipped:", exc)
+
+    try:
+        _lk_sync(cursor)
+    except Exception as exc:  # never let this block start-up
+        print("lookup sync skipped:", exc)
+
+    # Additive admin observability tables. Existing patient, billing, result,
+    # user and settings data are not modified by this migration.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS system_activity_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT,
+            occurred_at TEXT NOT NULL,
+            username TEXT,
+            role TEXT,
+            method TEXT,
+            path TEXT,
+            endpoint TEXT,
+            status_code INTEGER,
+            duration_ms REAL,
+            ip_address TEXT,
+            user_agent TEXT,
+            event_type TEXT,
+            error_type TEXT,
+            error_message TEXT,
+            traceback_text TEXT
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_system_activity_time ON system_activity_logs(occurred_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_system_activity_status ON system_activity_logs(status_code)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_system_activity_user ON system_activity_logs(username)")
 
     conn.commit()
     conn.close()
@@ -3972,7 +4294,7 @@ def dashboard(request: Request):
     if _shell_can(user, "reports", "can_view_reports"):
         try:
             cursor.execute(
-                "SELECT COALESCE(SUM(COALESCE(pat.price_override, t.price, 0)), 0) FROM patients p "
+                "SELECT COALESCE(SUM(" + _OS_SALES_PRICE + "), 0) FROM patients p "
                 "JOIN patient_assigned_tests pat ON pat.patient_id = p.id "
                 "JOIN tests t ON t.id = pat.test_id "
                 "WHERE substr(p.created_at, 1, 10) = ? AND (p.is_cancelled IS NULL OR p.is_cancelled = 0)",
@@ -4101,19 +4423,378 @@ def dashboard(request: Request):
         page = page.replace(key, val)
     return page
 
-# -------------------------------------------------------------
-# 2. MANAGE USERS ROUTE (100% Crash-Proof & Error-Free)
-# -------------------------------------------------------------
+# =============================================================
+# USER MANAGEMENT (rebuilt): permission picker, password reset,
+# validations, 3D card UI. Routes: /manage-users, /add-user,
+# /edit-user/{id}, /change-user-password/{id}, /delete-user/{id}
+# =============================================================
+USER_ROLES = ["Owner", "MLT", "Phlebotomist"]
+
+# (group title, icon, [(permission key, icon, short description)])
+PERMISSION_GROUPS = [
+    ("Patients & Results", "fa-user-injured", [
+        ("add_patient", "fa-user-plus", "Register new patients"),
+        ("can_edit_patients", "fa-user-pen", "Edit registered patient details"),
+        ("can_edit_results", "fa-file-pen", "Enter, edit and print test results"),
+        ("can_view_reports", "fa-file-medical", "View reports and analytics pages"),
+        ("share_reports", "fa-share-nodes", "Share reports and WhatsApp marketing"),
+    ]),
+    ("Billing", "fa-cash-register", [
+        ("cashier_billing", "fa-cash-register", "Take payments, discounts and refunds"),
+        ("can_cancel_bills", "fa-sliders", "Manage bills, tests and registrations"),
+    ]),
+    ("Analytics", "fa-chart-line", [
+        ("reports", "fa-chart-line", "Reports, sales &amp; finance, price list"),
+    ]),
+    ("Lab Setup", "fa-gear", [
+        ("add_test", "fa-vial", "Add new tests"),
+        ("manage_tests", "fa-gear", "Manage tests, ranges and packages"),
+        ("manage_doctors", "fa-user-doctor", "Manage referring doctors"),
+        ("manage_centers", "fa-hospital", "Manage collecting centers"),
+        ("outsource", "fa-truck-medical", "Out Lab: send tests out, receive reports, pay out labs"),
+        ("print_settings", "fa-sliders", "Change print layout settings"),
+    ]),
+    ("Administration", "fa-user-shield", [
+        ("manage_users", "fa-user-gear", "Add / edit / delete users, reset passwords"),
+        ("can_manage_users", "fa-user-gear", "Same as above (granular flag)"),
+    ]),
+]
+
+# Quick presets - they only tick boxes; the admin still reviews and saves.
+PERMISSION_PRESETS = {
+    "MLT": ["add_patient", "can_edit_patients", "can_edit_results", "can_view_reports", "share_reports"],
+    "Reception": ["add_patient", "can_edit_patients", "cashier_billing"],
+    "Cashier": ["cashier_billing", "add_patient"],
+}
+
+MIN_PASSWORD_LEN = 6
+
+USER_MESSAGES = {
+    "user_created": ("ok", "User created successfully."),
+    "user_updated": ("ok", "User access updated."),
+    "password_changed": ("ok", "Password changed. The user must sign in again with the new password."),
+    "user_deleted": ("ok", "User deleted."),
+    "reserved_username": ("err", "That username is reserved."),
+    "duplicate_user": ("err", "A user with that username already exists."),
+    "bad_username": ("err", "Username must be 3-40 characters: letters, numbers, dot, dash, underscore or @."),
+    "weak_password": ("err", f"Password must be at least {MIN_PASSWORD_LEN} characters."),
+    "password_mismatch": ("err", "The two passwords do not match."),
+    "bad_role": ("err", "Please choose a valid role."),
+    "missing_fields": ("err", "Username, password and role are all required."),
+    "user_not_found": ("err", "User not found."),
+    "cannot_delete_admin": ("err", "The primary administrator cannot be deleted."),
+    "cannot_delete_self": ("err", "You cannot delete the account you are signed in with."),
+    "self_lockout": ("err", "You cannot remove your own user-management access."),
+    "admin_protected": ("err", "The primary administrator account cannot be modified."),
+}
+
+
+def _user_banner_html(request: Request) -> str:
+    code = (request.query_params.get("msg") or request.query_params.get("error") or "").strip()
+    kind_msg = USER_MESSAGES.get(code)
+    if not kind_msg:
+        return ""
+    kind, text = kind_msg
+    icon = "fa-circle-check" if kind == "ok" else "fa-circle-exclamation"
+    return f'<div class="mu-banner {kind}"><i class="fa-solid {icon}"></i> {html.escape(text)}</div>'
+
+
+def _perm_picker_html(selected: set, role_select_id: str) -> str:
+    """Tick-box picker listing every permission in the system."""
+    selected = set(selected or ())
+    known = set()
+    groups_html = ""
+    groups = list(PERMISSION_GROUPS)
+    listed = {k for _t, _i, items in groups for (k, _ic, _d) in items}
+    extra = [(k, "fa-key", "") for k in PERMISSIONS if k not in listed]
+    if extra:
+        groups.append(("Other", "fa-key", extra))
+    for title, g_icon, items in groups:
+        items_html = ""
+        for key, icon, desc in items:
+            if key not in PERMISSIONS:
+                continue
+            known.add(key)
+            on = key in selected
+            items_html += (
+                f'<label class="pp-item{" on" if on else ""}">'
+                f'<input type="checkbox" name="permissions" value="{html.escape(key)}"{" checked" if on else ""}>'
+                f'<span class="pp-ic"><i class="fa-solid {icon}"></i></span>'
+                f'<span class="pp-tx"><b>{html.escape(PERMISSIONS[key])}</b><small>{desc}</small></span>'
+                f'<span class="pp-tick"><i class="fa-solid fa-check"></i></span></label>'
+            )
+        if not items_html:
+            continue
+        groups_html += (
+            f'<div class="pp-group"><div class="pp-gh"><span><i class="fa-solid {g_icon}"></i> {html.escape(title)}</span>'
+            f'<button type="button" class="pp-link" data-group-all>All</button></div>'
+            f'<div class="pp-grid">{items_html}</div></div>'
+        )
+    preset_btns = "".join(
+        f'<button type="button" class="pp-btn" data-preset="{html.escape(",".join(v))}">{html.escape(n)}</button>'
+        for n, v in PERMISSION_PRESETS.items()
+    )
+    return (
+        f'<div class="perm-picker" data-role-select="{html.escape(role_select_id)}">'
+        f'<div class="pp-tools"><span class="pp-lab">Quick presets:</span>{preset_btns}'
+        '<button type="button" class="pp-btn all" data-all>Select all</button>'
+        '<button type="button" class="pp-btn clr" data-clear>Clear</button>'
+        '<span class="pp-count"><b data-count>0</b> selected</span></div>'
+        '<div class="pp-owner"><i class="fa-solid fa-crown"></i> Owner role has full access - these ticks are ignored.</div>'
+        f'{groups_html}</div>'
+    )
+
+
+_MU_CSS = r"""
+<style>
+.mu{--mu-primary:var(--primary,#0f4c81);--mu-card:var(--card,#fff);--mu-text:var(--text,#1b2559);--mu-muted:var(--muted,#64748b);--mu-border:var(--border,#dbe4f0);--mu-soft:var(--primary-soft,#eaf2fb);
+ max-width:1180px;margin:0 auto;padding:6px 4px 40px;color:var(--mu-text);font-family:'Segoe UI',system-ui,Arial,sans-serif;}
+.mu *{box-sizing:border-box;}
+.mu-banner{padding:11px 16px;border-radius:12px;margin-bottom:16px;font-weight:700;font-size:14px;box-shadow:0 6px 14px rgba(15,23,42,.1),inset 0 1px 0 rgba(255,255,255,.6);}
+.mu-banner.ok{background:linear-gradient(180deg,#dcfce7,#bbf7d0);color:#166534;}
+.mu-banner.err{background:linear-gradient(180deg,#fee2e2,#fecaca);color:#991b1b;}
+.mu-top{display:flex;gap:14px;flex-wrap:wrap;align-items:stretch;margin-bottom:20px;perspective:1200px;}
+.mu-stat{flex:1;min-width:150px;padding:14px 18px;border-radius:16px;background:linear-gradient(160deg,var(--mu-card),var(--mu-soft));border:1px solid var(--mu-border);border-bottom:5px solid rgba(15,76,129,.25);
+ box-shadow:0 16px 26px -14px rgba(15,61,110,.35),inset 0 1px 0 rgba(255,255,255,.7);transform:rotateX(3deg);transition:.2s;}
+.mu-stat:hover{transform:rotateX(0) translateY(-4px);}
+.mu-stat b{display:block;font-size:28px;font-weight:800;color:var(--mu-primary);}
+.mu-stat span{font-size:12px;font-weight:700;color:var(--mu-muted);text-transform:uppercase;letter-spacing:.5px;}
+.mu-tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px;}
+.mu-search{flex:1;min-width:220px;height:44px;padding:0 14px 0 40px;border-radius:12px;border:1px solid var(--mu-border);background:var(--mu-card) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.4' stroke-linecap='round'><circle cx='11' cy='11' r='7'/><path d='m20 20-3.5-3.5'/></svg>") no-repeat 13px center;
+ color:var(--mu-text);font-size:14px;box-shadow:inset 0 2px 4px rgba(15,23,42,.08);outline:none;font-family:inherit;}
+.mu-search:focus{border-color:var(--mu-primary);box-shadow:inset 0 2px 4px rgba(15,23,42,.06),0 0 0 3px rgba(15,76,129,.15);}
+.mu-btn{display:inline-flex;align-items:center;gap:8px;border:0;border-radius:12px;padding:11px 20px;font-weight:800;font-size:14px;cursor:pointer;color:#fff;text-decoration:none;font-family:inherit;
+ background:linear-gradient(180deg,#2f80ed,#0f4c81);box-shadow:0 4px 0 #0a3560,0 8px 14px rgba(15,76,129,.3);transition:.1s;}
+.mu-btn:active{transform:translateY(4px);box-shadow:0 0 0 #0a3560;}
+.mu-btn.green{background:linear-gradient(180deg,#22c55e,#15803d);box-shadow:0 4px 0 #0f5c2c,0 8px 14px rgba(22,163,74,.3);}
+.mu-btn.gray{background:linear-gradient(180deg,#f8fafc,#e2e8f0);color:#334155;box-shadow:0 4px 0 #b6c2d4,0 8px 12px rgba(15,23,42,.1);}
+.mu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:20px;perspective:1400px;margin-bottom:30px;}
+.mu-user{background:linear-gradient(160deg,var(--mu-card),var(--mu-soft));border-radius:18px;border:1px solid var(--mu-border);border-bottom:6px solid rgba(15,76,129,.22);padding:16px;
+ box-shadow:0 20px 30px -14px rgba(15,61,110,.32),0 4px 8px rgba(15,23,42,.05),inset 0 1px 0 rgba(255,255,255,.7);transform:rotateX(2deg);transform-origin:50% 100%;transition:transform .2s,box-shadow .2s;}
+.mu-user:hover{transform:rotateX(0) translateY(-6px);box-shadow:0 28px 38px -16px rgba(15,61,110,.4),inset 0 1px 0 rgba(255,255,255,.7);}
+.mu-uh{display:flex;align-items:center;gap:12px;margin-bottom:12px;}
+.mu-av{width:48px;height:48px;border-radius:14px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:20px;flex:none;
+ box-shadow:0 5px 10px rgba(0,0,0,.25),inset 0 2px 0 rgba(255,255,255,.35);text-shadow:0 1px 2px rgba(0,0,0,.3);}
+.mu-un{font-weight:800;font-size:16px;word-break:break-word;}
+.mu-id{font-size:11.5px;color:var(--mu-muted);}
+.mu-role{margin-left:auto;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;padding:5px 10px;border-radius:99px;background:var(--mu-soft);color:var(--mu-primary);border:1px solid var(--mu-border);}
+.mu-role.owner{background:linear-gradient(180deg,#fef3c7,#fde68a);color:#92400e;border-color:#fcd34d;}
+.mu-chips{display:flex;flex-wrap:wrap;gap:5px;min-height:30px;margin-bottom:14px;}
+.mu-chip{font-size:11px;font-weight:700;padding:3px 9px;border-radius:99px;background:rgba(15,76,129,.1);color:var(--mu-primary);}
+.mu-chip.more{background:#e2e8f0;color:#475569;}
+.mu-chip.none{background:#fee2e2;color:#991b1b;}
+.mu-act{display:flex;gap:8px;flex-wrap:wrap;}
+.mu-act a,.mu-act button{flex:1;min-width:84px;text-align:center;border:0;border-radius:10px;padding:9px 10px;font-weight:800;font-size:12.5px;cursor:pointer;text-decoration:none;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:.1s;}
+.mu-act .e{background:linear-gradient(180deg,#eff6ff,#dbeafe);color:#1d4ed8;box-shadow:0 3px 0 #b3c9ee;}
+.mu-act .p{background:linear-gradient(180deg,#fffbeb,#fef3c7);color:#b45309;box-shadow:0 3px 0 #e8d08a;}
+.mu-act .d{background:linear-gradient(180deg,#fef2f2,#fee2e2);color:#b91c1c;box-shadow:0 3px 0 #efb4b4;}
+.mu-act a:active,.mu-act button:active{transform:translateY(3px);box-shadow:none;}
+.mu-act form{flex:1;margin:0;display:flex;}
+.mu-act form button{width:100%;}
+.mu-empty{padding:34px;text-align:center;color:var(--mu-muted);border:2px dashed var(--mu-border);border-radius:16px;grid-column:1/-1;}
+.mu-card{background:linear-gradient(160deg,var(--mu-card),var(--mu-soft));border-radius:20px;border:1px solid var(--mu-border);border-bottom:6px solid rgba(15,76,129,.22);padding:22px;margin-bottom:24px;
+ box-shadow:0 22px 34px -16px rgba(15,61,110,.35),inset 0 1px 0 rgba(255,255,255,.7);}
+.mu-card h3{margin:0 0 16px;font-size:18px;display:flex;align-items:center;gap:10px;color:var(--mu-primary);}
+.mu-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px;margin-bottom:16px;}
+.mu-f > label{display:block;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.4px;color:var(--mu-text);margin-bottom:6px;}
+.mu-in{width:100%;height:46px;padding:0 14px;border:1px solid var(--mu-border);border-radius:12px;font-size:14.5px;background:var(--mu-card);color:var(--mu-text);
+ box-shadow:inset 0 2px 4px rgba(15,23,42,.08);outline:none;font-family:inherit;}
+.mu-in:focus{border-color:var(--mu-primary);box-shadow:inset 0 2px 4px rgba(15,23,42,.06),0 0 0 3px rgba(15,76,129,.15);}
+.mu-pw{position:relative;display:flex;gap:8px;}
+.mu-pw .mu-in{padding-right:44px;}
+.mu-eye{position:absolute;right:8px;top:7px;width:32px;height:32px;border:0;background:transparent;color:#94a3b8;cursor:pointer;border-radius:8px;}
+.mu-eye:hover{color:var(--mu-primary);background:var(--mu-soft);}
+.mu-gen{flex:none;height:46px;border:0;border-radius:12px;padding:0 14px;font-weight:800;cursor:pointer;background:linear-gradient(180deg,#f8fafc,#e2e8f0);color:#334155;box-shadow:0 3px 0 #b6c2d4;font-family:inherit;}
+.mu-meter{height:6px;border-radius:99px;background:#e2e8f0;margin-top:7px;overflow:hidden;}
+.mu-meter i{display:block;height:100%;width:0;border-radius:99px;transition:.2s;}
+.mu-hint{font-size:11.5px;color:var(--mu-muted);margin-top:5px;}
+.perm-picker{border:1px solid var(--mu-border);border-radius:16px;padding:14px;background:rgba(255,255,255,.35);box-shadow:inset 0 2px 6px rgba(15,23,42,.06);}
+.pp-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;}
+.pp-lab{font-size:12px;font-weight:800;color:var(--mu-muted);}
+.pp-btn{border:0;border-radius:9px;padding:7px 12px;font-weight:800;font-size:12px;cursor:pointer;color:#0f3d6e;font-family:inherit;background:linear-gradient(180deg,#fff,#e2e8f0);box-shadow:0 3px 0 #b6c2d4;}
+.pp-btn:active{transform:translateY(3px);box-shadow:none;}
+.pp-btn.all{color:#166534;} .pp-btn.clr{color:#b91c1c;}
+.pp-count{margin-left:auto;font-size:12.5px;color:var(--mu-muted);} .pp-count b{color:var(--mu-primary);font-size:15px;}
+.pp-owner{display:none;padding:9px 12px;border-radius:10px;background:#fef3c7;color:#92400e;font-weight:700;font-size:12.5px;margin-bottom:12px;}
+.perm-picker.owner .pp-owner{display:block;}
+.perm-picker.owner .pp-group{opacity:.45;}
+.pp-group{margin-bottom:14px;}
+.pp-gh{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;color:var(--mu-primary);margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid var(--mu-border);}
+.pp-link{border:0;background:transparent;color:#2563eb;font-weight:800;font-size:12px;cursor:pointer;text-decoration:underline;font-family:inherit;}
+.pp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;}
+.pp-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:13px;cursor:pointer;background:linear-gradient(180deg,var(--mu-card),#f1f5f9);border:1px solid var(--mu-border);border-bottom:4px solid #cbd5e1;
+ box-shadow:0 6px 10px -6px rgba(15,23,42,.25);transition:transform .12s,box-shadow .12s,border-color .12s;user-select:none;}
+.pp-item:hover{transform:translateY(-2px);box-shadow:0 10px 14px -8px rgba(15,23,42,.35);}
+.pp-item input{display:none;}
+.pp-ic{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:#e2e8f0;color:#64748b;flex:none;font-size:14px;box-shadow:inset 0 -2px 0 rgba(0,0,0,.08);}
+.pp-tx{flex:1;min-width:0;} .pp-tx b{display:block;font-size:13px;} .pp-tx small{display:block;font-size:11px;color:var(--mu-muted);line-height:1.3;}
+.pp-tick{width:24px;height:24px;border-radius:50%;border:2px solid #cbd5e1;display:flex;align-items:center;justify-content:center;font-size:11px;color:transparent;background:#fff;flex:none;}
+.pp-item.on{background:linear-gradient(180deg,#ecfdf5,#d1fae5);border-color:#6ee7b7;border-bottom-color:#34d399;}
+.pp-item.on .pp-ic{background:linear-gradient(180deg,#34d399,#059669);color:#fff;}
+.pp-item.on .pp-tick{background:#16a34a;border-color:#16a34a;color:#fff;}
+.mu-modal{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;background:rgba(15,23,42,.55);backdrop-filter:blur(3px);padding:16px;}
+.mu-modal.show{display:flex;}
+.mu-mbox{width:100%;max-width:440px;border-radius:20px;background:var(--mu-card);padding:22px;border-bottom:6px solid rgba(15,76,129,.3);box-shadow:0 30px 60px rgba(0,0,0,.4);animation:muIn .2s ease-out;}
+@keyframes muIn{from{opacity:0;transform:translateY(12px) scale(.97);}to{opacity:1;transform:none;}}
+.mu-mbox h3{margin:0 0 4px;color:var(--mu-primary);} .mu-mbox p{margin:0 0 14px;font-size:13px;color:var(--mu-muted);}
+.mu-mf{display:flex;gap:10px;justify-content:flex-end;margin-top:16px;}
+.mu-err{color:#b91c1c;font-size:12.5px;font-weight:700;min-height:18px;margin-top:6px;}
+/* ---- standard flat look (overrides the older 3D styling) ---- */
+.mu{padding:2px 0 24px;}
+.mu-banner{border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:13px;box-shadow:none;}
+.mu-banner.ok{background:#e8f5e9;border:1px solid #bbf7d0;} .mu-banner.err{background:#fef2f2;border:1px solid #fecaca;}
+.mu-top{gap:8px;margin-bottom:12px;perspective:none;}
+.mu-stat{flex:none;min-width:0;display:flex;align-items:baseline;gap:8px;padding:6px 14px;border-radius:8px;background:var(--mu-soft);border:1px solid transparent;box-shadow:none;transform:none !important;}
+.mu-stat b{display:inline;font-size:17px;} .mu-stat span{font-size:11px;}
+.mu-tools{gap:8px;margin-bottom:12px;}
+.mu-search{height:36px;border-radius:8px;box-shadow:none;font-size:13px;}
+.mu-search:focus{box-shadow:0 0 0 3px var(--mu-soft);}
+.mu-btn,.mu-btn.green,.mu-btn.gray{height:36px;border-radius:8px;padding:0 16px;font-size:13px;font-weight:700;box-shadow:none;background:var(--mu-primary);color:#fff;transition:filter .12s;}
+.mu-btn:hover{filter:brightness(1.1);} .mu-btn:active{transform:none;box-shadow:none;}
+.mu-btn.green{background:#16a34a;}
+.mu-btn.gray{background:var(--mu-card);color:var(--mu-text);border:1px solid var(--mu-border);}
+.mu-btn.gray:hover{background:var(--mu-soft);filter:none;}
+.mu-grid{display:block;perspective:none;margin-bottom:16px;}
+.mu-tw{background:var(--mu-card);border:1px solid var(--mu-border);border-radius:12px;box-shadow:0 2px 10px rgba(13,71,161,.06);overflow:hidden;}
+.mu-table{width:100%;border-collapse:collapse;font-size:13px;}
+.mu-table th{background:var(--mu-primary);color:#fff;text-align:left;padding:8px 12px;font-size:12px;font-weight:700;}
+.mu-table td{padding:8px 12px;border-bottom:1px solid var(--mu-border);vertical-align:middle;}
+.mu-table tbody tr:hover td{background:var(--mu-soft);}
+.mu-table tr:last-child td{border-bottom:0;}
+.mu-cell{display:flex;align-items:center;gap:10px;}
+.mu-av{width:32px;height:32px;border-radius:50%;font-size:14px;box-shadow:none;text-shadow:none;}
+.mu-un{font-size:14px;} .mu-id{font-size:11px;}
+.mu-role{margin-left:0;font-size:10.5px;padding:3px 9px;}
+.mu-role.owner{background:#fef3c7;}
+.mu-chips{min-height:0;margin:0;gap:4px;} .mu-chip{font-size:10.5px;padding:2px 8px;}
+.mu-table .mu-act{flex-wrap:nowrap;gap:6px;justify-content:flex-end;}
+.mu-act a,.mu-act button{flex:none;min-width:0;height:28px;padding:0 10px;border-radius:7px;font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:5px;box-shadow:none !important;border:1px solid var(--mu-border);}
+.mu-act .e{background:var(--mu-card);color:var(--mu-primary);} .mu-act .e:hover,.mu-act .p:hover{background:var(--mu-soft);}
+.mu-act .p{background:var(--mu-card);color:#b45309;}
+.mu-act .d{background:var(--mu-card);color:#b91c1c;border-color:#fecaca;} .mu-act .d:hover{background:#fef2f2;}
+.mu-act form{flex:none;} .mu-act form button{width:auto;}
+.mu-empty{border-radius:12px;padding:22px;}
+.mu-card{border-radius:12px;border-bottom:1px solid var(--mu-border);padding:14px 16px;margin-bottom:14px;box-shadow:0 2px 10px rgba(13,71,161,.06);background:var(--mu-card);}
+.mu-card h3{font-size:15px;margin-bottom:10px;}
+.mu-row{gap:10px 12px;margin-bottom:10px;}
+.mu-f > label{font-size:11.5px;margin-bottom:3px;}
+.mu-in{height:34px;border-radius:8px;font-size:13px;padding:0 10px;box-shadow:none;}
+.mu-in:focus{box-shadow:0 0 0 3px var(--mu-soft);}
+.mu-pw .mu-in{padding-right:40px;} .mu-eye{top:3px;right:5px;width:28px;height:28px;}
+.mu-gen{height:34px;border-radius:8px;box-shadow:none;background:var(--mu-card);border:1px solid var(--mu-border);color:var(--mu-text);font-size:12px;}
+.perm-picker{border-radius:10px;padding:10px;background:transparent;box-shadow:none;}
+.pp-tools{gap:6px;margin-bottom:8px;}
+.pp-btn{height:28px;padding:0 10px;border-radius:7px;font-size:11.5px;box-shadow:none;background:var(--mu-card);border:1px solid var(--mu-border);}
+.pp-btn:hover{background:var(--mu-soft);} .pp-btn:active{transform:none;}
+.pp-group{margin-bottom:8px;}
+.pp-grid{grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px;}
+.pp-item{padding:6px 9px;border-radius:8px;gap:8px;box-shadow:none;background:var(--mu-card);}
+.pp-item:hover{transform:none;box-shadow:none;border-color:var(--mu-primary);}
+.pp-ic{width:26px;height:26px;border-radius:7px;font-size:12px;box-shadow:none;}
+.pp-tx b{font-size:12.5px;} .pp-tx small{font-size:10.5px;}
+.pp-tick{width:18px;height:18px;font-size:9px;}
+.pp-item.on{background:#ecfdf5;border-color:#6ee7b7;}
+.pp-item.on .pp-ic{background:#16a34a;}
+.mu-mbox{border-radius:12px;border-bottom:1px solid var(--mu-border);padding:18px;}
+.mu-table tr.mu-user{background:none;border:0;box-shadow:none;transform:none !important;padding:0;border-radius:0;}
+.mu-user:hover{transform:none;box-shadow:none;}
+.pp-item{border:1px solid var(--mu-border) !important;} .pp-item.on{border-color:#6ee7b7 !important;}
+.pp-item:hover{border-color:var(--mu-primary) !important;}
+@media(max-width:760px){.mu-table .hide-sm{display:none;} .mu-table .mu-act{flex-wrap:wrap;}}
+</style>
+"""
+
+_MU_JS = r"""
+<script>
+(function(){
+ function $(s,r){return (r||document).querySelector(s);} function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s));}
+ $$('.perm-picker').forEach(function(pk){
+  var boxes=$$('input[type=checkbox]',pk), cnt=$('[data-count]',pk);
+  function sync(){var n=0;boxes.forEach(function(b){b.closest('.pp-item').classList.toggle('on',b.checked);if(b.checked)n++;});cnt.textContent=n;}
+  pk.addEventListener('change',sync);
+  $$('[data-preset]',pk).forEach(function(b){b.onclick=function(){var set=b.getAttribute('data-preset').split(',');boxes.forEach(function(c){c.checked=set.indexOf(c.value)>-1;});sync();};});
+  var all=$('[data-all]',pk); if(all) all.onclick=function(){boxes.forEach(function(c){c.checked=true;});sync();};
+  var clr=$('[data-clear]',pk); if(clr) clr.onclick=function(){boxes.forEach(function(c){c.checked=false;});sync();};
+  $$('[data-group-all]',pk).forEach(function(b){b.onclick=function(){var g=$$('input[type=checkbox]',b.closest('.pp-group'));var allOn=g.every(function(c){return c.checked;});g.forEach(function(c){c.checked=!allOn;});sync();};});
+  var rs=document.getElementById(pk.getAttribute('data-role-select'));
+  function role(){pk.classList.toggle('owner',!!rs&&rs.value==='Owner');}
+  if(rs){rs.addEventListener('change',role);role();}
+  sync();
+ });
+ function score(v){var s=0;if(v.length>=6)s++;if(v.length>=10)s++;if(/[A-Z]/.test(v)&&/[a-z]/.test(v))s++;if(/\d/.test(v))s++;if(/[^A-Za-z0-9]/.test(v))s++;return s;}
+ $$('[data-pw]').forEach(function(inp){
+  var m=inp.parentNode.parentNode.querySelector('.mu-meter i');
+  inp.addEventListener('input',function(){if(!m)return;var s=score(inp.value);m.style.width=(s*20)+'%';m.style.background=['#ef4444','#ef4444','#f59e0b','#eab308','#22c55e','#16a34a'][s];});
+ });
+ $$('.mu-eye').forEach(function(b){b.onclick=function(){var i=b.parentNode.querySelector('input');i.type=i.type==='password'?'text':'password';b.firstElementChild.className='fa-regular '+(i.type==='password'?'fa-eye':'fa-eye-slash');};});
+ $$('.mu-gen').forEach(function(b){b.onclick=function(){
+  var ch='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#$%',a=new Uint32Array(12),o='';(window.crypto||window.msCrypto).getRandomValues(a);
+  for(var i=0;i<a.length;i++)o+=ch[a[i]%ch.length];
+  var f=b.closest('form');$$('input[data-pw]',f).forEach(function(i){i.value=o;i.type='text';i.dispatchEvent(new Event('input'));});
+ };});
+ var q=$('#muSearch');
+ if(q) q.addEventListener('input',function(){var t=q.value.toLowerCase();$$('.mu-user').forEach(function(c){c.style.display=c.getAttribute('data-search').indexOf(t)>-1?'':'none';});});
+ var modal=$('#muPwModal');
+ window.muPw=function(id,name){var f=$('#muPwForm');f.action='/change-user-password/'+id;$('#muPwName').textContent=name;f.reset();$('#muPwErr').textContent='';$('.mu-meter i',f).style.width='0';modal.classList.add('show');setTimeout(function(){$('input[name=new_password]',f).focus();},50);};
+ window.muClose=function(){modal.classList.remove('show');};
+ if(modal){modal.addEventListener('click',function(e){if(e.target===modal)muClose();});document.addEventListener('keydown',function(e){if(e.key==='Escape')muClose();});}
+ $$('form[data-pwcheck]').forEach(function(f){f.addEventListener('submit',function(e){
+  var a=$('input[name=new_password]',f),b=$('input[name=confirm_password]',f),er=$('.mu-err',f);
+  var msg='';if(a.value.length<__MINLEN__)msg='Password must be at least __MINLEN__ characters.';else if(a.value!==b.value)msg='The two passwords do not match.';
+  if(msg){e.preventDefault();if(er)er.textContent=msg;else alert(msg);}
+ });});
+})();
+</script>
+""".replace("__MINLEN__", str(MIN_PASSWORD_LEN))
+
+
+def _invalidate_user_sessions(username: str, keep_token: str = "") -> None:
+    """Sign the user out everywhere (used after a password change)."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return
+    try:
+        with _SESSIONS_LOCK:
+            for tok in [t for t, e in SESSIONS.items()
+                        if str(e.get("username", "")).strip().lower() == uname and t != keep_token]:
+                SESSIONS.pop(tok, None)
+    except Exception:
+        pass
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if keep_token:
+            cur.execute("DELETE FROM sessions WHERE LOWER(TRIM(username)) = ? AND token != ?", (uname, keep_token))
+        else:
+            cur.execute("DELETE FROM sessions WHERE LOWER(TRIM(username)) = ?", (uname,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _user_row_val(u, key, default=""):
+    try:
+        return u[key] if key in u.keys() and u[key] is not None else default
+    except Exception:
+        return default
+
+
+_AVATAR_COLORS = ["#2563eb", "#7c3aed", "#db2777", "#ea580c", "#059669", "#0891b2", "#4f46e5", "#be123c"]
+
+
+def _can_manage_users_req(request: Request) -> bool:
+    return bool(user_can(request, "manage_users") or user_can(request, "can_manage_users"))
+
+
 @app.get("/manage-users", response_class=HTMLResponse)
 def manage_users(request: Request):
     current_user = get_current_user(request)
-    if not user_has_access(current_user, "manage_users"):
+    if not (user_has_access(current_user, "manage_users") or _can_manage_users_req(request)):
         return render_locked_page("Manage Users")
 
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # 1. Ensure table and columns exist properly
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4122,228 +4803,1047 @@ def manage_users(request: Request):
             role TEXT
         )
     ''')
-    try:
-        cursor.execute("ALTER TABLE users ADD COLUMN role TEXT")
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        cursor.execute("ALTER TABLE users ADD COLUMN permissions TEXT")
-        conn.commit()
-    except Exception:
-        pass
-        
-    # The primary administrator is deliberately excluded from the user list.
-    # It cannot be edited or deleted, so showing it only invites confusion
-    # and offers an attack surface via the row's action links.
+    for _alter in ("ALTER TABLE users ADD COLUMN role TEXT", "ALTER TABLE users ADD COLUMN permissions TEXT"):
+        try:
+            cursor.execute(_alter)
+            conn.commit()
+        except Exception:
+            pass
+    # The primary administrator is never listed (cannot be edited/deleted).
     cursor.execute(
-        "SELECT * FROM users WHERE LOWER(TRIM(COALESCE(username, ''))) != ?",
+        "SELECT * FROM users WHERE LOWER(TRIM(COALESCE(username, ''))) != ? ORDER BY LOWER(username)",
         (PROTECTED_ADMIN_USERNAME,)
     )
     users = cursor.fetchall()
     conn.close()
 
-    users_rows = ""
-    if users:
-        for u in users:
-            # Safe extraction preventing any KeyError / IndexError
-            try:
-                u_id = u["id"]
-            except Exception:
-                u_id = u[0] if len(u) > 0 else 1
-            
-            try:
-                u_name = u["username"]
-            except Exception:
-                u_name = u[1] if len(u) > 1 else "Unknown"
-            
-            try:
-                u_role = u["role"] if "role" in u.keys() and u["role"] else "MLT"
-            except Exception:
-                u_role = "MLT"
+    n_owner = 0
+    cards = ""
+    for u in users:
+        u_id = _user_row_val(u, "id", 0)
+        u_name = str(_user_row_val(u, "username", "Unknown"))
+        u_role = str(_user_row_val(u, "role", "") or "MLT")
+        perms = [p for p in str(_user_row_val(u, "permissions", "")).split(",") if p]
+        is_owner = u_role.strip().lower() in FULL_ACCESS_ROLES
+        n_owner += 1 if is_owner else 0
+        if is_owner:
+            chips = '<span class="mu-chip">Full access</span>'
+        elif perms:
+            shown = "".join(f'<span class="mu-chip">{html.escape(PERMISSIONS.get(p, p))}</span>' for p in perms[:4])
+            more = f'<span class="mu-chip more">+{len(perms) - 4} more</span>' if len(perms) > 4 else ""
+            chips = shown + more
+        else:
+            chips = '<span class="mu-chip none">No permissions</span>'
+        color = _AVATAR_COLORS[sum(ord(c) for c in u_name) % len(_AVATAR_COLORS)]
+        initial = html.escape((u_name[:1] or "?").upper())
+        search = html.escape(f"{u_name} {u_role} {' '.join(PERMISSIONS.get(p, p) for p in perms)}".lower(), quote=True)
+        cards += f"""
+        <tr class="mu-user" data-search="{search}">
+          <td><div class="mu-cell"><div class="mu-av" style="background:{color};">{initial}</div>
+            <div><div class="mu-un">{html.escape(u_name)}</div><div class="mu-id">User #{u_id}</div></div></div></td>
+          <td><span class="mu-role{' owner' if is_owner else ''}">{html.escape(u_role)}</span></td>
+          <td class="hide-sm"><div class="mu-chips">{chips}</div></td>
+          <td><div class="mu-act">
+            <a class="e" href="/edit-user/{u_id}"><i class="fa-solid fa-user-shield"></i> Access</a>
+            <button type="button" class="p" onclick="muPw({u_id}, this.getAttribute('data-n'))" data-n="{html.escape(u_name, quote=True)}"><i class="fa-solid fa-key"></i> Password</button>
+            <form action="/delete-user/{u_id}" method="post" onsubmit="return confirm('Delete user &quot;{html.escape(u_name, quote=True)}&quot;? This cannot be undone.');">
+              <button type="submit" class="d"><i class="fa-solid fa-trash"></i> Delete</button>
+            </form>
+          </div></td>
+        </tr>"""
+    if not cards:
+        cards = '<tr><td colspan="4" class="mu-empty">No users yet. Create the first one below.</td></tr>'
 
-            try:
-                u_perms_raw = u["permissions"] if "permissions" in u.keys() and u["permissions"] else ""
-            except Exception:
-                u_perms_raw = ""
-            u_perms_set = {p for p in u_perms_raw.split(",") if p}
-            if u_role.strip().lower() in FULL_ACCESS_ROLES:
-                perms_display = "All (Owner)"
-            elif u_perms_set:
-                perms_display = ", ".join(PERMISSIONS.get(p, p) for p in u_perms_set)
-            else:
-                perms_display = "<span style='color:#a0aec0;'>None</span>"
-
-            users_rows += f"""
-            <tr>
-                <td style="padding: 12px; font-weight: 700;">#{u_id}</td>
-                <td style="padding: 12px; font-weight: 600;">{u_name}</td>
-                <td style="padding: 12px;">
-                    <span style="background: rgba(13, 71, 161, 0.1); color: var(--btn-color); padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; text-transform: uppercase;">
-                        {u_role}
-                    </span>
-                </td>
-                <td style="padding: 12px; font-size: 12px;">{perms_display}</td>
-                <td style="padding: 12px; text-align: center; white-space: nowrap;">
-                    <a href="/edit-user/{u_id}" style="color: #0d47a1; text-decoration: none; font-weight: 700; font-size: 12px; background: rgba(13, 71, 161, 0.1); padding: 6px 12px; border-radius: 6px; margin-right: 6px;">
-                        <i class="fa-solid fa-pen"></i> Edit
-                    </a>
-                    <a href="/delete-user/{u_id}" onclick="return confirm('Are you sure you want to delete this user?');" style="color: #e53e3e; text-decoration: none; font-weight: 700; font-size: 12px; background: rgba(229, 62, 62, 0.1); padding: 6px 12px; border-radius: 6px;">
-                        <i class="fa-solid fa-trash"></i> Delete
-                    </a>
-                </td>
-            </tr>
-            """
-    else:
-        users_rows = '<tr><td colspan="5" style="padding: 20px; text-align: center; color: var(--text-muted);">No users found. Create a new user below.</td></tr>'
-
-    permission_checkboxes = ""
-    for perm_key, perm_label in PERMISSIONS.items():
-        permission_checkboxes += f"""
-        <label style="display:flex; align-items:center; gap:8px; margin-bottom:8px; font-size:14px; font-weight:600;">
-            <input type="checkbox" name="permissions" value="{perm_key}"> {html.escape(perm_label)}
-        </label>
-        """
-
-    return f"""
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Lab System - Manage Users</title>
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            :root {{
-                --bg-color: #f4f7fe;
-                --header-bg: #0d47a1;
-                --card-bg: #ffffff;
-                --text-main: #1b2559;
-                --text-muted: #707eae;
-                --border-color: #e2e8f0;
-                --btn-color: #0d47a1;
-                --shadow: 0px 8px 24px rgba(0, 0, 0, 0.05);
-            }}
-            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }}
-            body {{ background: var(--bg-color); color: var(--text-main); }}
-            
-            .header {{
-                background: var(--header-bg);
-                color: white;
-                padding: 14px 28px;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-            }}
-            .header h2 {{ font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }}
-            
-            .back-btn {{
-                background: rgba(255, 255, 255, 0.2);
-                color: white;
-                text-decoration: none;
-                padding: 6px 14px;
-                border-radius: 20px;
-                font-size: 13px;
-                font-weight: 600;
-                transition: 0.2s;
-            }}
-            .back-btn:hover {{ background: rgba(255, 255, 255, 0.3); }}
-
-            .container {{ padding: 25px; max-width: 900px; margin: auto; }}
-            
-            .card {{
-                background: var(--card-bg);
-                padding: 24px;
-                border-radius: 14px;
-                box-shadow: var(--shadow);
-                border: 1px solid var(--border-color);
-                margin-bottom: 25px;
-            }}
-            
-            .card h3 {{ margin-bottom: 16px; font-size: 16px; font-weight: 700; color: var(--text-main); display: flex; align-items: center; gap: 8px; }}
-
-            .form-group {{ margin-bottom: 15px; }}
-            .form-group label {{ display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }}
-            .form-control {{ width: 100%; padding: 10px 14px; border: 1px solid var(--border-color); border-radius: 8px; font-size: 14px; outline: none; }}
-            .form-control:focus {{ border-color: var(--btn-color); }}
-
-            .submit-btn {{
-                background: var(--btn-color);
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 8px;
-                font-weight: 700;
-                font-size: 14px;
-                cursor: pointer;
-                transition: 0.2s;
-            }}
-            .submit-btn:hover {{ opacity: 0.9; }}
-
-            table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-            th {{ background: var(--header-bg); color: white; text-align: left; padding: 12px; font-weight: 600; }}
-            td {{ border-bottom: 1px solid var(--border-color); }}
-            tr:hover {{ background: rgba(0,0,0,0.01); }}
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h2><i class="fa-solid fa-user-gear"></i> User Management</h2>
-            <a href="/dashboard" class="back-btn"><i class="fa-solid fa-arrow-left"></i> Back to Dashboard</a>
+    add_form = f"""
+    <div class="mu-card" id="addUser">
+      <h3><i class="fa-solid fa-user-plus"></i> Add New System User</h3>
+      <form action="/add-user" method="post" data-pwcheck>
+        <div class="mu-row">
+          <div class="mu-f"><label for="nu">Username</label>
+            <input class="mu-in" id="nu" type="text" name="username" required minlength="3" maxlength="40" autocomplete="off" placeholder="e.g. nimal.mlt" pattern="[A-Za-z0-9._@\\-]+"></div>
+          <div class="mu-f"><label for="nr">Role</label>
+            <select class="mu-in" id="nr" name="role">{''.join(f'<option value="{r}"' + (' selected' if r == 'MLT' else '') + f'>{r}</option>' for r in USER_ROLES)}</select></div>
         </div>
-
-        <div class="container">
-            <!-- Add User Form -->
-            <div class="card">
-                <h3><i class="fa-solid fa-user-plus"></i> Add New System User</h3>
-                <form action="/add-user" method="POST">
-                    <div class="form-group">
-                        <label>Username</label>
-                        <input type="text" name="username" class="form-control" required placeholder="Enter username">
-                    </div>
-                    <div class="form-group">
-                        <label>Password</label>
-                        <input type="password" name="password" class="form-control" required placeholder="Enter password">
-                    </div>
-                    <div class="form-group">
-                        <label>Role</label>
-                        <select name="role" class="form-control">
-                            <option value="Owner">Owner</option>
-                            <option value="MLT" selected>MLT</option>
-                            <option value="Phlebotomist">Phlebotomist</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Permissions (ignored if role is Owner - Owner always has full access)</label>
-                        {permission_checkboxes}
-                    </div>
-                    <button type="submit" class="submit-btn"><i class="fa-solid fa-check"></i> Create User</button>
-                </form>
-            </div>
-
-            <!-- Existing Users Table -->
-            <div class="card">
-                <h3><i class="fa-solid fa-users"></i> Existing Users</h3>
-                <table>
-                    <thead>
-                        <tr>
-                            <th>ID</th>
-                            <th>Username</th>
-                            <th>Role</th>
-                            <th>Permissions</th>
-                            <th style="text-align: center;">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {users_rows}
-                    </tbody>
-                </table>
-            </div>
+        <div class="mu-row">
+          <div class="mu-f"><label>Password</label>
+            <div class="mu-pw"><input class="mu-in" type="password" name="new_password" data-pw required autocomplete="new-password" placeholder="Min {MIN_PASSWORD_LEN} characters">
+              <button type="button" class="mu-eye" tabindex="-1"><i class="fa-regular fa-eye"></i></button></div>
+            <div class="mu-meter"><i></i></div></div>
+          <div class="mu-f"><label>Confirm Password</label>
+            <div class="mu-pw"><input class="mu-in" type="password" name="confirm_password" required autocomplete="new-password" placeholder="Re-type password">
+              <button type="button" class="mu-gen" title="Generate a strong password"><i class="fa-solid fa-wand-magic-sparkles"></i> Generate</button></div></div>
         </div>
-    </body>
-    </html>
-    """
+        <div class="mu-f" style="margin-bottom:16px;"><label>Permissions</label>
+          {_perm_picker_html(set(), "nr")}</div>
+        <div class="mu-err"></div>
+        <button type="submit" class="mu-btn green"><i class="fa-solid fa-check"></i> Create User</button>
+      </form>
+    </div>"""
+
+    modal = f"""
+    <div class="mu-modal" id="muPwModal">
+      <div class="mu-mbox">
+        <h3><i class="fa-solid fa-key"></i> Change Password</h3>
+        <p>Set a new password for <b id="muPwName"></b>. They will be signed out everywhere.</p>
+        <form id="muPwForm" method="post" data-pwcheck>
+          <div class="mu-f" style="margin-bottom:12px;"><label>New Password</label>
+            <div class="mu-pw"><input class="mu-in" type="password" name="new_password" data-pw required autocomplete="new-password" placeholder="Min {MIN_PASSWORD_LEN} characters">
+              <button type="button" class="mu-eye" tabindex="-1"><i class="fa-regular fa-eye"></i></button></div>
+            <div class="mu-meter"><i></i></div></div>
+          <div class="mu-f"><label>Confirm Password</label>
+            <div class="mu-pw"><input class="mu-in" type="password" name="confirm_password" required autocomplete="new-password" placeholder="Re-type password">
+              <button type="button" class="mu-gen"><i class="fa-solid fa-wand-magic-sparkles"></i> Generate</button></div></div>
+          <div class="mu-err" id="muPwErr"></div>
+          <div class="mu-mf"><button type="button" class="mu-btn gray" onclick="muClose()">Cancel</button>
+            <button type="submit" class="mu-btn"><i class="fa-solid fa-check"></i> Save Password</button></div>
+        </form>
+      </div>
+    </div>"""
+
+    staff = len(users) - n_owner
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lab System - Manage Users</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+{_MU_CSS}
+</head><body>
+<div class="mu">
+  {_user_banner_html(request)}
+  <div class="mu-top">
+    <div class="mu-stat"><b>{len(users)}</b><span>Total users</span></div>
+    <div class="mu-stat"><b>{n_owner}</b><span>Owners</span></div>
+    <div class="mu-stat"><b>{staff}</b><span>Staff</span></div>
+  </div>
+  <div class="mu-tools">
+    <input id="muSearch" class="mu-search" type="search" placeholder="Search users, roles or permissions..." autocomplete="off">
+    <a class="mu-btn green" href="#addUser"><i class="fa-solid fa-user-plus"></i> Add User</a>
+  </div>
+  <div class="mu-grid"><div class="mu-tw"><table class="mu-table">
+    <thead><tr><th>User</th><th>Role</th><th class="hide-sm">Permissions</th><th style="text-align:right;">Actions</th></tr></thead>
+    <tbody>{cards}</tbody></table></div></div>
+  {add_form}
+</div>
+{modal}
+{_MU_JS}
+</body></html>"""
+
+
+@app.post("/add-user")
+async def add_user(request: Request):
+    if not _can_manage_users_req(request):
+        return render_locked_page("Manage Users")
+
+    form_data = await request.form()
+    username = str(form_data.get("username", "")).strip()
+    password = str(form_data.get("new_password", form_data.get("password", "")))
+    confirm = form_data.get("confirm_password")
+    role = str(form_data.get("role", "")).strip()
+    selected_permissions = form_data.getlist("permissions")
+    permissions_str = ",".join(p for p in selected_permissions if p in PERMISSIONS)
+
+    def back(code):
+        return RedirectResponse(url=f"/manage-users?error={code}", status_code=303)
+
+    if not (username and password and role):
+        return back("missing_fields")
+    if username.lower() == PROTECTED_ADMIN_USERNAME:
+        return back("reserved_username")
+    if not re.fullmatch(r"[A-Za-z0-9._@\-]{3,40}", username):
+        return back("bad_username")
+    role = next((r for r in USER_ROLES if r.lower() == role.lower()), "")
+    if not role:
+        return back("bad_role")
+    if len(password) < MIN_PASSWORD_LEN:
+        return back("weak_password")
+    if confirm is not None and str(confirm) != password:
+        return back("password_mismatch")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM users WHERE LOWER(TRIM(COALESCE(username, ''))) = ? LIMIT 1", (username.lower(),))
+    if cursor.fetchone():
+        conn.close()
+        return back("duplicate_user")
+    cursor.execute(
+        "INSERT INTO users (username, password, role, permissions) VALUES (?, ?, ?, ?)",
+        (username, hash_password(password), role, permissions_str)
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/manage-users?msg=user_created", status_code=303)
+
+
+@app.get("/edit-user/{user_id}", response_class=HTMLResponse)
+def edit_user_page(user_id: int, request: Request):
+    if not _can_manage_users_req(request):
+        return render_locked_page("Manage Users")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+    u = cursor.fetchone()
+    conn.close()
+    if not u:
+        return HTMLResponse("<h3>User not found.</h3><a href='/manage-users'>Back</a>", status_code=404)
+
+    u_name = str(_user_row_val(u, "username", ""))
+    if u_name.strip().lower() == PROTECTED_ADMIN_USERNAME:
+        return HTMLResponse(
+            "<h3>The primary administrator account cannot be edited.</h3><a href='/manage-users'>Back</a>",
+            status_code=403
+        )
+
+    u_role = str(_user_row_val(u, "role", "") or "MLT")
+    u_perms = {p for p in str(_user_row_val(u, "permissions", "")).split(",") if p}
+    role_options = "".join(
+        f'<option value="{r}"{" selected" if r.lower() == u_role.lower() else ""}>{r}</option>' for r in USER_ROLES
+    )
+    color = _AVATAR_COLORS[sum(ord(c) for c in u_name) % len(_AVATAR_COLORS)]
+
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lab System - Edit User</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+{_MU_CSS}
+</head><body>
+<div class="mu">
+  {_user_banner_html(request)}
+  <a href="/manage-users" class="mu-btn gray" style="margin-bottom:16px;"><i class="fa-solid fa-arrow-left"></i> All users</a>
+  <div class="mu-card">
+    <div class="mu-uh" style="margin-bottom:18px;">
+      <div class="mu-av" style="background:linear-gradient(160deg,{color},#0b1f4a);width:58px;height:58px;font-size:24px;">{html.escape((u_name[:1] or '?').upper())}</div>
+      <div><div class="mu-un" style="font-size:20px;">{html.escape(u_name)}</div><div class="mu-id">User #{user_id} &middot; edit role and permissions</div></div>
+    </div>
+    <form action="/edit-user/{user_id}" method="post">
+      <div class="mu-row"><div class="mu-f"><label for="er">Role</label>
+        <select class="mu-in" id="er" name="role">{role_options}</select></div></div>
+      <div class="mu-f" style="margin-bottom:16px;"><label>Permissions</label>
+        {_perm_picker_html(u_perms, "er")}</div>
+      <button type="submit" class="mu-btn green"><i class="fa-solid fa-check"></i> Save Changes</button>
+      <a href="/manage-users" class="mu-btn gray" style="margin-left:8px;">Cancel</a>
+    </form>
+  </div>
+  <div class="mu-card">
+    <h3><i class="fa-solid fa-key"></i> Change Password</h3>
+    <form action="/change-user-password/{user_id}?back=edit" method="post" data-pwcheck>
+      <div class="mu-row">
+        <div class="mu-f"><label>New Password</label>
+          <div class="mu-pw"><input class="mu-in" type="password" name="new_password" data-pw required autocomplete="new-password" placeholder="Min {MIN_PASSWORD_LEN} characters">
+            <button type="button" class="mu-eye" tabindex="-1"><i class="fa-regular fa-eye"></i></button></div>
+          <div class="mu-meter"><i></i></div></div>
+        <div class="mu-f"><label>Confirm Password</label>
+          <div class="mu-pw"><input class="mu-in" type="password" name="confirm_password" required autocomplete="new-password" placeholder="Re-type password">
+            <button type="button" class="mu-gen" title="Generate a strong password"><i class="fa-solid fa-wand-magic-sparkles"></i> Generate</button></div></div>
+      </div>
+      <div class="mu-hint" style="margin:-6px 0 12px;">The user is signed out everywhere and must log in with the new password.</div>
+      <div class="mu-err"></div>
+      <button type="submit" class="mu-btn"><i class="fa-solid fa-key"></i> Update Password</button>
+    </form>
+  </div>
+</div>
+{_MU_JS}
+</body></html>"""
+
+
+@app.post("/edit-user/{user_id}")
+async def edit_user_post(user_id: int, request: Request):
+    if not _can_manage_users_req(request):
+        return render_locked_page("Manage Users")
+
+    form_data = await request.form()
+    role = next((r for r in USER_ROLES if r.lower() == str(form_data.get("role", "")).strip().lower()), "")
+    selected_permissions = form_data.getlist("permissions")
+    permissions_str = ",".join(p for p in selected_permissions if p in PERMISSIONS)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT username FROM users WHERE id = ?", (user_id,))
+    target = cursor.fetchone()
+    if not target:
+        conn.close()
+        return HTMLResponse("<h3>User not found.</h3><a href='/manage-users'>Back</a>", status_code=404)
+    target_username = str(_user_row_val(target, "username", "")).strip()
+    if target_username.lower() == PROTECTED_ADMIN_USERNAME:
+        conn.close()
+        return HTMLResponse(
+            "<h3>The primary administrator account cannot be modified.</h3><a href='/manage-users'>Back</a>",
+            status_code=403
+        )
+    if not role:
+        conn.close()
+        return RedirectResponse(url=f"/edit-user/{user_id}?error=bad_role", status_code=303)
+
+    # Do not let someone remove their own user-management access by accident.
+    me = (request.cookies.get("username", "") or "").strip().lower()
+    if me and me == target_username.lower() and role.lower() not in FULL_ACCESS_ROLES:
+        sel = set(permissions_str.split(","))
+        if not ({"manage_users", "can_manage_users"} & sel):
+            conn.close()
+            return RedirectResponse(url=f"/edit-user/{user_id}?error=self_lockout", status_code=303)
+
+    cursor.execute("UPDATE users SET role = ?, permissions = ? WHERE id = ?", (role, permissions_str, user_id))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/manage-users?msg=user_updated", status_code=303)
+
+
+@app.post("/change-user-password/{user_id}")
+async def change_user_password(user_id: int, request: Request):
+    if not _can_manage_users_req(request):
+        return render_locked_page("Manage Users")
+
+    form_data = await request.form()
+    new_pw = str(form_data.get("new_password", ""))
+    confirm = form_data.get("confirm_password")
+    back_edit = request.query_params.get("back") == "edit"
+
+    def back(code, ok=False):
+        base = f"/edit-user/{user_id}" if back_edit and not ok else "/manage-users"
+        key = "msg" if ok else "error"
+        return RedirectResponse(url=f"{base}?{key}={code}", status_code=303)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT username FROM users WHERE id = ?", (user_id,))
+    target = cursor.fetchone()
+    if not target:
+        conn.close()
+        return back("user_not_found")
+    target_username = str(_user_row_val(target, "username", "")).strip()
+    if target_username.lower() == PROTECTED_ADMIN_USERNAME:
+        conn.close()
+        return back("admin_protected")
+    if len(new_pw) < MIN_PASSWORD_LEN:
+        conn.close()
+        return back("weak_password")
+    if confirm is not None and str(confirm) != new_pw:
+        conn.close()
+        return back("password_mismatch")
+
+    cursor.execute("UPDATE users SET password = ? WHERE id = ?", (hash_password(new_pw), user_id))
+    conn.commit()
+    conn.close()
+    # Keep the admin's own session if they changed their own password.
+    me = (request.cookies.get("username", "") or "").strip().lower()
+    keep = (request.cookies.get("session_token", "") or "") if me == target_username.lower() else ""
+    _invalidate_user_sessions(target_username, keep_token=keep)
+    FAILED_LOGINS.pop((request.client.host if request.client else "unknown", target_username), None)
+    return back("password_changed", ok=True)
+
+
+def _delete_user_impl(user_id: int, request: Request):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT username FROM users WHERE id = ?", (user_id,))
+    target = cursor.fetchone()
+    if not target:
+        conn.close()
+        return RedirectResponse(url="/manage-users?error=user_not_found", status_code=303)
+    target_username = str(_user_row_val(target, "username", "")).strip()
+    if target_username.lower() == PROTECTED_ADMIN_USERNAME:
+        conn.close()
+        return RedirectResponse(url="/manage-users?error=cannot_delete_admin", status_code=303)
+    current_username = (request.cookies.get("username", "") or "").strip()
+    if current_username and target_username.lower() == current_username.lower():
+        conn.close()
+        return RedirectResponse(url="/manage-users?error=cannot_delete_self", status_code=303)
+    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    _invalidate_user_sessions(target_username)
+    return RedirectResponse(url="/manage-users?msg=user_deleted", status_code=303)
+
+
+@app.post("/delete-user/{user_id}")
+async def delete_user_post(user_id: int, request: Request):
+    """Delete a user. POST only (a GET link could be triggered by any page
+    the admin visits). Needs database-verified manage-users permission and
+    refuses to delete the primary admin or the caller's own account."""
+    if not _can_manage_users_req(request):
+        return render_locked_page("Manage Users")
+    return _delete_user_impl(user_id, request)
+
+
+@app.get("/delete-user/{user_id}")
+def delete_user_get_legacy(user_id: int, request: Request):
+    """Old links no longer delete anything - they just return to the list."""
+    return RedirectResponse(url="/manage-users", status_code=303)
+
+
+
+# =============================================================
+# TEST PRICE LIST (smart): inline add/edit prices, bulk adjust,
+# printable layouts. Saved prices are what Billing and new
+# registrations use (tests.price).
+# =============================================================
+def _ensure_price_history_table(cursor) -> None:
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS test_price_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_id INTEGER NOT NULL,
+            old_price REAL,
+            new_price REAL,
+            changed_by TEXT,
+            changed_at TEXT
+        )
+    """)
+
+
+def _render_pricelist_page(request: Request):
+    import json as _json
+    can_edit = bool(user_can(request, "manage_tests") or user_can(request, "add_test"))
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id, COALESCE(test_code, ''), COALESCE(test_name, ''), COALESCE(department, ''), "
+            "COALESCE(specimen, ''), COALESCE(price, 0) FROM tests "
+            "ORDER BY LOWER(COALESCE(department, '')), LOWER(test_name)"
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    data = [{"id": r[0], "code": str(r[1]).strip(), "name": str(r[2]).strip(),
+             "dept": (str(r[3]).strip() or "General"), "spec": str(r[4]).strip(),
+             "price": float(r[5] or 0)} for r in rows]
+    payload = _json.dumps(data).replace("</", "<\\/")
+    page = _PRICELIST_TEMPLATE
+    page = page.replace("__DATA__", payload)
+    page = page.replace("__CAN_EDIT__", "true" if can_edit else "false")
+    page = page.replace("__TODAY__", now_colombo().strftime("%d/%m/%Y"))
+    return HTMLResponse(page)
+
+
+@app.post("/api/update-test-prices")
+async def api_update_test_prices(request: Request):
+    if not (user_can(request, "manage_tests") or user_can(request, "add_test")):
+        return JSONResponse({"ok": False, "error": "You do not have permission to change prices."}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid request."}, status_code=400)
+    changes = body.get("changes") if isinstance(body, dict) else None
+    freeze = bool(body.get("freeze_existing")) if isinstance(body, dict) else False
+    if not isinstance(changes, list) or not changes:
+        return JSONResponse({"ok": False, "error": "No changes to save."}, status_code=400)
+    if len(changes) > 2000:
+        return JSONResponse({"ok": False, "error": "Too many changes at once."}, status_code=400)
+
+    clean = []
+    for ch in changes:
+        try:
+            tid = int(ch.get("id"))
+            price = round(float(ch.get("price")), 2)
+        except (TypeError, ValueError, AttributeError):
+            return JSONResponse({"ok": False, "error": "Invalid price value."}, status_code=400)
+        if not (price == price) or price < 0 or price > 10_000_000:
+            return JSONResponse({"ok": False, "error": "Prices must be between 0 and 10,000,000."}, status_code=400)
+        clean.append((tid, price))
+
+    user = (request.cookies.get("username", "") or "").strip()
+    now_iso = now_colombo().isoformat(timespec="seconds")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    updated = 0
+    try:
+        _ensure_price_history_table(cursor)
+        try:
+            _ensure_package_tables(cursor)   # guarantees patient_assigned_tests.price_override
+        except Exception:
+            pass
+        for tid, price in clean:
+            cursor.execute("SELECT COALESCE(price, 0) FROM tests WHERE id = ?", (tid,))
+            row = cursor.fetchone()
+            if not row:
+                continue
+            old = float(row[0] or 0)
+            if abs(old - price) < 0.005:
+                continue
+            if freeze:
+                # Keep earlier patients at the price they were registered with.
+                cursor.execute(
+                    "UPDATE patient_assigned_tests SET price_override = ? "
+                    "WHERE test_id = ? AND price_override IS NULL", (old, tid))
+            cursor.execute("UPDATE tests SET price = ? WHERE id = ?", (price, tid))
+            cursor.execute(
+                "INSERT INTO test_price_history (test_id, old_price, new_price, changed_by, changed_at) VALUES (?, ?, ?, ?, ?)",
+                (tid, old, price, user, now_iso))
+            updated += 1
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        return JSONResponse({"ok": False, "error": f"Could not save prices: {exc}"}, status_code=500)
+    conn.close()
+    return JSONResponse({"ok": True, "updated": updated})
+
+
+_PRICELIST_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lab System - Test Price List</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<style>
+.pl{--p:var(--primary,#0f4c81);--plc:var(--card,#fff);--tx:var(--text,#1e293b);--mu:var(--muted,#64748b);--bd:var(--border,#dbe4f0);--soft:var(--primary-soft,#eaf2fb);
+ max-width:1250px;margin:0 auto;padding:4px 4px 50px;color:var(--tx);font-family:'Segoe UI',system-ui,Arial,sans-serif;}
+.pl *{box-sizing:border-box;}
+.pl-tools{background:linear-gradient(160deg,var(--plc),var(--soft));border:1px solid var(--bd);border-bottom:5px solid rgba(15,76,129,.22);border-radius:18px;padding:16px;margin-bottom:16px;
+ box-shadow:0 18px 28px -14px rgba(15,61,110,.3),inset 0 1px 0 rgba(255,255,255,.7);}
+.pl-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;}
+.pl-row+.pl-row{margin-top:12px;padding-top:12px;border-top:1px dashed var(--bd);}
+.pl-in,.pl-sel{height:40px;border:1px solid var(--bd);border-radius:11px;padding:0 12px;font-size:14px;background:var(--plc);color:var(--tx);outline:none;font-family:inherit;box-shadow:inset 0 2px 4px rgba(15,23,42,.07);}
+.pl-in:focus,.pl-sel:focus{border-color:var(--p);box-shadow:0 0 0 3px rgba(15,76,129,.15);}
+.pl-search{flex:1;min-width:220px;}
+.pl-btn{height:40px;border:0;border-radius:11px;padding:0 16px;font-weight:800;font-size:13.5px;cursor:pointer;color:#fff;font-family:inherit;display:inline-flex;align-items:center;gap:7px;
+ background:linear-gradient(180deg,#2f80ed,#0f4c81);box-shadow:0 4px 0 #0a3560,0 7px 12px rgba(15,76,129,.28);transition:.1s;}
+.pl-btn:active{transform:translateY(4px);box-shadow:0 0 0 #0a3560;}
+.pl-btn.green{background:linear-gradient(180deg,#22c55e,#15803d);box-shadow:0 4px 0 #0f5c2c,0 7px 12px rgba(22,163,74,.28);}
+.pl-btn.gray{background:linear-gradient(180deg,#f8fafc,#e2e8f0);color:#334155;box-shadow:0 4px 0 #b6c2d4,0 7px 10px rgba(15,23,42,.1);}
+.pl-btn.amber{background:linear-gradient(180deg,#fbbf24,#d97706);box-shadow:0 4px 0 #92400e,0 7px 12px rgba(217,119,6,.3);}
+.pl-btn:disabled{opacity:.5;cursor:not-allowed;}
+.pl-chk{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:var(--tx);cursor:pointer;user-select:none;}
+.pl-lab{font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.4px;color:var(--mu);}
+.pl-stats{display:flex;gap:10px;flex-wrap:wrap;margin-left:auto;}
+.pl-pill{background:var(--plc);border:1px solid var(--bd);border-radius:99px;padding:5px 12px;font-size:12px;font-weight:800;color:var(--mu);box-shadow:0 2px 0 var(--bd);}
+.pl-pill b{color:var(--p);} .pl-pill.warn b{color:#d97706;} .pl-pill.chg b{color:#dc2626;}
+.pl-note{font-size:12px;color:var(--mu);margin-top:10px;}
+.pl-sheet{background:var(--plc);border:1px solid var(--bd);border-radius:18px;padding:22px;box-shadow:0 18px 28px -16px rgba(15,61,110,.3);}
+.pl-head{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--p);padding-bottom:10px;margin-bottom:14px;}
+.pl-head h2{margin:0;font-size:22px;color:var(--p);letter-spacing:.3px;} .pl-head small{color:var(--mu);font-weight:700;}
+.pl-head .lab{font-weight:800;color:var(--tx);text-align:right;}
+.pl-cols{display:grid;gap:22px;align-items:start;} .pl-cols.two{grid-template-columns:1fr 1fr;}
+table.plt{width:100%;border-collapse:collapse;font-size:var(--fs,13.5px);}
+.plt th{text-align:left;padding:8px 8px;font-size:.85em;text-transform:uppercase;letter-spacing:.4px;color:var(--mu);border-bottom:2px solid var(--bd);background:var(--soft);position:sticky;top:0;}
+.plt td{padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:middle;}
+.plt td.n{color:var(--mu);width:38px;} .plt td.c{font-weight:800;color:var(--p);white-space:nowrap;} .plt td.nm{font-weight:700;}
+.plt th.pr,.plt td.pr{text-align:right;white-space:nowrap;width:150px;}
+.plt tr.g td{background:linear-gradient(90deg,var(--soft),transparent);font-weight:800;color:var(--p);text-transform:uppercase;font-size:.85em;letter-spacing:.5px;padding:8px;border-bottom:1px solid var(--p);}
+.plt tr.unset td.pr .pin{border-color:#f59e0b;background:#fffbeb;}
+.plt tr.chg td.pr .pin{border-color:#dc2626;background:#fef2f2;font-weight:800;}
+.pin{width:120px;height:32px;text-align:right;border:1px solid var(--bd);border-radius:8px;padding:0 8px;font-size:1em;font-weight:700;background:var(--plc);color:var(--tx);outline:none;font-family:inherit;box-shadow:inset 0 2px 3px rgba(15,23,42,.08);}
+.pin:focus{border-color:var(--p);box-shadow:0 0 0 3px rgba(15,76,129,.15);}
+.pin[readonly]{background:transparent;border-color:transparent;box-shadow:none;}
+.pv{display:none;}
+.pl-empty{padding:30px;text-align:center;color:var(--mu);}
+.pl-toast{position:fixed;right:20px;bottom:20px;z-index:99999;padding:12px 18px;border-radius:12px;font-weight:800;color:#fff;box-shadow:0 12px 26px rgba(0,0,0,.3);display:none;max-width:360px;}
+.pl-toast.ok{background:linear-gradient(180deg,#22c55e,#15803d);} .pl-toast.err{background:linear-gradient(180deg,#ef4444,#b91c1c);}
+/* ---- standard flat look (overrides the older 3D styling) ---- */
+.pl-tools{background:var(--plc);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin-bottom:12px;box-shadow:0 2px 10px rgba(13,71,161,.06);}
+.pl-row{gap:8px;}
+.pl-row+.pl-row{margin-top:10px;padding-top:10px;border-top:1px solid var(--bd);}
+.pl-in,.pl-sel{height:34px;border-radius:8px;padding:0 10px;font-size:13px;box-shadow:none;}
+.pl-in:focus,.pl-sel:focus{box-shadow:0 0 0 3px var(--soft);}
+.pl-btn,.pl-btn.green,.pl-btn.gray,.pl-btn.amber{height:34px;border-radius:8px;padding:0 14px;font-size:13px;font-weight:700;box-shadow:none;background:var(--p);color:#fff;transition:filter .12s;}
+.pl-btn:hover{filter:brightness(1.1);} .pl-btn:active{transform:none;box-shadow:none;}
+.pl-btn.green{background:#16a34a;}
+.pl-btn.gray{background:var(--plc);color:var(--tx);border:1px solid var(--bd);}
+.pl-btn.gray:hover{background:var(--soft);filter:none;}
+.pl-btn.amber{background:#d97706;}
+.pl-lab{font-size:11px;min-width:92px;}
+.pl-pill{border-radius:8px;padding:4px 10px;font-size:12px;box-shadow:none;background:var(--soft);border-color:transparent;}
+.pl-note{margin-top:8px;font-size:11.5px;}
+.pl-sheet{border-radius:12px;padding:16px 18px;box-shadow:0 2px 10px rgba(13,71,161,.06);}
+.pl-head{padding-bottom:8px;margin-bottom:10px;}
+.pl-head h2{font-size:18px;}
+.plt th{padding:7px 8px;background:var(--p);color:#fff;border-bottom:0;font-size:.8em;}
+.plt td{padding:4px 8px;}
+.plt tbody tr:not(.g):hover td{background:var(--soft);}
+.plt tr.g td{background:var(--soft);border-bottom:1px solid var(--bd);padding:6px 8px;}
+.pin{height:28px;width:110px;border-radius:6px;box-shadow:none;}
+.pin:focus{box-shadow:0 0 0 3px var(--soft);}
+.pl-fs-s{--fs:12px;} .pl-fs-m{--fs:13.5px;} .pl-fs-l{--fs:15.5px;}
+@media(max-width:900px){.pl-cols.two{grid-template-columns:1fr;} .pl-stats{margin-left:0;}}
+@page{size:A4;margin:12mm;}
+@media print{
+ .ms-page-titlebar,.no-print,.pl-tools,.pl-toast{display:none !important;}
+ .pl{max-width:none;padding:0;} .pl-sheet{border:0;box-shadow:none;padding:0;border-radius:0;}
+ .pin{display:none !important;} .pv{display:inline !important;font-weight:700;}
+ .plt th{position:static;background:#eee !important;color:#000;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+ .plt td{border-bottom:.5px solid #999;color:#000;padding:3px 6px;} .plt tr{page-break-inside:avoid;break-inside:avoid;}
+ .plt thead{display:table-header-group;}
+ .plt tr.g td{background:#f3f3f3 !important;color:#000;border-bottom:1px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+ .plt td.c{color:#000;} .pl-head h2{color:#000;} .pl-head{border-bottom:2px solid #000;}
+ .plt tr.unset .pv{color:#999;}
+}
+</style></head><body>
+<div class="pl" id="pl">
+ <div class="pl-tools no-print">
+  <div class="pl-row">
+   <input id="q" class="pl-in pl-search" type="search" placeholder="Search test name or code..." autocomplete="off">
+   <select id="dept" class="pl-sel"><option value="">All departments</option></select>
+   <label class="pl-chk"><input type="checkbox" id="onlyUnset"> Only without price</label>
+   <div class="pl-stats">
+    <span class="pl-pill">Tests <b id="sTotal">0</b></span>
+    <span class="pl-pill">Showing <b id="sShow">0</b></span>
+    <span class="pl-pill warn">No price <b id="sUnset">0</b></span>
+    <span class="pl-pill chg">Changed <b id="sChg">0</b></span>
+   </div>
+  </div>
+  <div class="pl-row" id="editRow">
+   <span class="pl-lab">Bulk adjust (shown tests):</span>
+   <select id="bOp" class="pl-sel"><option value="inc">Increase</option><option value="dec">Decrease</option></select>
+   <input id="bVal" class="pl-in" type="number" min="0" step="0.01" placeholder="Amount" style="width:110px;">
+   <select id="bType" class="pl-sel"><option value="pct">%</option><option value="rs">Rs.</option></select>
+   <select id="bRound" class="pl-sel"><option value="0">No rounding</option><option value="5">Round to 5</option><option value="10">Round to 10</option><option value="50">Round to 50</option></select>
+   <button class="pl-btn gray" id="bApply" type="button"><i class="fa-solid fa-wand-magic-sparkles"></i> Apply</button>
+   <button class="pl-btn gray" id="bReset" type="button"><i class="fa-solid fa-rotate-left"></i> Undo changes</button>
+   <span style="flex:1"></span>
+   <label class="pl-chk" title="Patients already registered keep the price they were registered with. New registrations and billing for new patients use the new price."><input type="checkbox" id="freeze" checked> Keep old price for existing patients</label>
+   <button class="pl-btn green" id="save" type="button" disabled><i class="fa-solid fa-floppy-disk"></i> Save prices</button>
+  </div>
+  <div class="pl-row">
+   <span class="pl-lab">Print layout:</span>
+   <label class="pl-chk"><input type="checkbox" id="oGroup" checked> Group by department</label>
+   <label class="pl-chk"><input type="checkbox" id="oCode" checked> Code</label>
+   <label class="pl-chk"><input type="checkbox" id="oDept"> Department column</label>
+   <label class="pl-chk"><input type="checkbox" id="oSpec"> Specimen</label>
+   <select id="oCols" class="pl-sel"><option value="1">1 column</option><option value="2">2 columns</option></select>
+   <select id="oFs" class="pl-sel"><option value="s">Small text</option><option value="m" selected>Medium text</option><option value="l">Large text</option></select>
+   <span style="flex:1"></span>
+   <button class="pl-btn" id="print" type="button"><i class="fa-solid fa-print"></i> Print / Save PDF</button>
+  </div>
+  <div class="pl-note" id="note"></div>
+ </div>
+ <div class="pl-sheet pl-fs-m" id="sheet">
+  <div class="pl-head"><div><h2>Test Price List</h2><small>As of __TODAY__</small></div><div class="lab">MEDISTAR MEDICAL LABORATORY</div></div>
+  <div id="cols" class="pl-cols"></div>
+ </div>
+</div>
+<div class="pl-toast" id="toast"></div>
+<script>
+(function(){
+ var TESTS=__DATA__, CAN_EDIT=__CAN_EDIT__;
+ var orig={}, cur={}, $=function(i){return document.getElementById(i);};
+ TESTS.forEach(function(t){orig[t.id]=t.price;cur[t.id]=t.price;});
+ var fmt=function(n){return Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});};
+ var depts=Array.from(new Set(TESTS.map(function(t){return t.dept;}))).sort();
+ depts.forEach(function(d){var o=document.createElement('option');o.value=d;o.textContent=d;$('dept').appendChild(o);});
+ $('sTotal').textContent=TESTS.length;
+ if(!CAN_EDIT){$('editRow').style.display='none';$('note').textContent='You can view and print the price list. Ask an administrator for the Manage Tests permission to change prices.';}
+ else $('note').textContent='Saved prices are used by Billing and by every new registration straight away. Tests highlighted in amber have no price yet - type one in.';
+ function toast(msg,kind){var t=$('toast');t.className='pl-toast '+kind;t.textContent=msg;t.style.display='block';clearTimeout(toast.h);toast.h=setTimeout(function(){t.style.display='none';},4200);}
+ function filtered(){
+  var q=$('q').value.trim().toLowerCase(),d=$('dept').value,u=$('onlyUnset').checked;
+  return TESTS.filter(function(t){
+   if(d&&t.dept!==d)return false; if(u&&!(Number(cur[t.id])>0))return false;
+   return !q||(t.name+' '+t.code+' '+t.dept).toLowerCase().indexOf(q)>-1;
+  });
+ }
+ function changedList(){return TESTS.filter(function(t){return Math.abs(Number(cur[t.id])-Number(orig[t.id]))>=0.005;});}
+ function stats(shown){
+  $('sShow').textContent=shown; $('sUnset').textContent=TESTS.filter(function(t){return !(Number(cur[t.id])>0);}).length;
+  var c=changedList().length; $('sChg').textContent=c; $('save').disabled=!(CAN_EDIT&&c>0);
+ }
+ function buildTable(items,startNo){
+  var group=$('oGroup').checked,showCode=$('oCode').checked,showDept=$('oDept').checked&&!group,showSpec=$('oSpec').checked;
+  var tb=document.createElement('table'); tb.className='plt';
+  var h='<thead><tr><th>#</th>'+(showCode?'<th>Code</th>':'')+'<th>Test name</th>'+(showDept?'<th>Department</th>':'')+(showSpec?'<th>Specimen</th>':'')+'<th class="pr">Price (Rs.)</th></tr></thead><tbody></tbody>';
+  tb.innerHTML=h; var body=tb.querySelector('tbody'), span=2+(showCode?1:0)+(showDept?1:0)+(showSpec?1:0), n=startNo;
+  items.forEach(function(it){
+   var tr=document.createElement('tr');
+   if(it.h){tr.className='g';var td=document.createElement('td');td.colSpan=span+1;td.textContent=it.h;tr.appendChild(td);body.appendChild(tr);return;}
+   var t=it.t; n++;
+   var price=Number(cur[t.id]), unset=!(price>0), chg=Math.abs(price-Number(orig[t.id]))>=0.005;
+   tr.className=(unset?'unset ':'')+(chg?'chg':''); tr.setAttribute('data-id',t.id);
+   var cells='<td class="n">'+n+'</td>'+(showCode?'<td class="c"></td>':'')+'<td class="nm"></td>'+(showDept?'<td class="d"></td>':'')+(showSpec?'<td class="s"></td>':'')+'<td class="pr"></td>';
+   tr.innerHTML=cells;
+   var tds=tr.children,i=1;
+   if(showCode){tds[i].textContent=t.code||'-';i++;}
+   tds[i].textContent=t.name;i++;
+   if(showDept){tds[i].textContent=t.dept;i++;}
+   if(showSpec){tds[i].textContent=t.spec||'-';i++;}
+   var pc=tds[i]; var inp=document.createElement('input'); inp.type='number'; inp.className='pin'; inp.min='0'; inp.step='0.01'; inp.setAttribute('data-id',t.id);
+   inp.value=unset&&!chg?'':price; inp.placeholder=unset?'Set price':''; if(!CAN_EDIT)inp.readOnly=true;
+   var pv=document.createElement('span'); pv.className='pv'; pv.textContent=unset?'-':fmt(price);
+   inp.addEventListener('input',function(){
+    var v=parseFloat(inp.value); cur[t.id]=isNaN(v)||v<0?0:v;
+    var c=Math.abs(cur[t.id]-orig[t.id])>=0.005; tr.classList.toggle('chg',c); tr.classList.toggle('unset',!(cur[t.id]>0));
+    pv.textContent=cur[t.id]>0?fmt(cur[t.id]):'-'; stats(Number($('sShow').textContent));
+   });
+   inp.addEventListener('keydown',function(e){
+    if(e.key==='Enter'){e.preventDefault();var all=Array.from(document.querySelectorAll('.pin'));var nx=all[all.indexOf(inp)+1];if(nx){nx.focus();nx.select();}}
+    if(e.key==='Escape'){inp.value=orig[t.id]>0?orig[t.id]:'';inp.dispatchEvent(new Event('input'));}
+   });
+   inp.addEventListener('focus',function(){inp.select();});
+   pc.appendChild(inp); pc.appendChild(pv); body.appendChild(tr);
+  });
+  return tb;
+ }
+ function render(){
+  var list=filtered(), group=$('oGroup').checked, items=[], last=null;
+  list.forEach(function(t){ if(group&&t.dept!==last){items.push({h:t.dept});last=t.dept;} items.push({t:t}); });
+  var cols=$('cols'); cols.innerHTML='';
+  var two=$('oCols').value==='2'&&items.length>8; cols.className='pl-cols'+(two?' two':'');
+  $('sheet').className='pl-sheet pl-fs-'+$('oFs').value;
+  if(!items.length){cols.innerHTML='<div class="pl-empty">No tests match.</div>';}
+  else if(!two){cols.appendChild(buildTable(items,0));}
+  else{
+   var mid=Math.ceil(items.length/2); if(items[mid-1].h)mid--;
+   var a=items.slice(0,mid), b=items.slice(mid);
+   if(group&&b.length&&!b[0].h){var g=null;for(var i=mid-1;i>=0;i--){if(items[i].h){g=items[i].h;break;}} if(g)b.unshift({h:g+' (cont.)'});}
+   var cnt=a.filter(function(x){return x.t;}).length;
+   cols.appendChild(buildTable(a,0)); cols.appendChild(buildTable(b,cnt));
+  }
+  stats(list.length);
+ }
+ ['q','dept','onlyUnset','oGroup','oCode','oDept','oSpec','oCols','oFs'].forEach(function(id){$(id).addEventListener(id==='q'?'input':'change',render);});
+ $('bApply').onclick=function(){
+  var v=parseFloat($('bVal').value); if(isNaN(v)||v<=0){toast('Enter an amount first.','err');return;}
+  var op=$('bOp').value==='inc'?1:-1, pct=$('bType').value==='pct', r=parseFloat($('bRound').value), n=0;
+  filtered().forEach(function(t){
+   var p=Number(cur[t.id]); if(!(p>0))return;
+   var np=pct?p*(1+op*v/100):p+op*v; if(r>0)np=Math.round(np/r)*r; np=Math.max(0,Math.round(np*100)/100); cur[t.id]=np; n++;
+  });
+  render(); toast(n+' price(s) adjusted - review, then press Save prices.','ok');
+ };
+ $('bReset').onclick=function(){TESTS.forEach(function(t){cur[t.id]=orig[t.id];});render();};
+ $('save').onclick=function(){
+  var ch=changedList(); if(!ch.length)return;
+  var zero=ch.filter(function(t){return !(cur[t.id]>0);}).length;
+  if(!confirm('Save '+ch.length+' price change(s)?'+(zero?'\n'+zero+' test(s) will be saved with no price (0).':'')))return;
+  $('save').disabled=true;
+  fetch('/api/update-test-prices',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',
+   body:JSON.stringify({freeze_existing:$('freeze').checked,changes:ch.map(function(t){return {id:t.id,price:cur[t.id]};})})})
+  .then(function(r){return r.json().catch(function(){return {ok:false,error:'Unexpected response'};});})
+  .then(function(d){
+   if(d.ok){ch.forEach(function(t){orig[t.id]=cur[t.id];t.price=cur[t.id];});render();toast('Saved '+d.updated+' price(s). Billing now uses them.','ok');}
+   else{toast(d.error||'Could not save.','err');stats(Number($('sShow').textContent));}
+  }).catch(function(){toast('Network error - nothing was saved.','err');stats(Number($('sShow').textContent));});
+ };
+ $('print').onclick=function(){ if(changedList().length&&!confirm('You have unsaved price changes. The printout will show the typed (unsaved) prices. Print anyway?'))return; window.print(); };
+ window.addEventListener('beforeunload',function(e){if(changedList().length){e.preventDefault();e.returnValue='';}});
+ render();
+})();
+</script>
+</body></html>
+"""
+
+
+
+# =============================================================
+# TEST-WISE COUNT (Reports & Analytics): every test with how many
+# times it was performed, and a complete per-test detail view.
+# =============================================================
+def _render_test_count_page(request: Request):
+    import json as _json
+    qp = request.query_params
+    preset = (qp.get("preset") or "").strip()
+    start_date = (qp.get("start_date") or "").strip()
+    end_date = (qp.get("end_date") or "").strip()
+    doctor = (qp.get("doctor") or "all").strip() or "all"
+    center = (qp.get("center") or "all").strip() or "all"
+    today = now_colombo().date()
+    if not preset and not start_date and not end_date:
+        preset = "this_month"
+        start_date, end_date = today.replace(day=1).isoformat(), today.isoformat()
+    if preset == "all":
+        start_date = end_date = ""
+
+    where = "WHERE (p.is_cancelled IS NULL OR p.is_cancelled = 0)"
+    params = []
+    if start_date and end_date:
+        where += " AND date(p.created_at) BETWEEN ? AND ?"
+        params += [start_date, end_date]
+    if doctor != "all":
+        where += " AND p.doctor = ?"
+        params.append(doctor)
+    if center != "all":
+        where += " AND COALESCE(p.center, p.collecting_center) = ?"
+        params.append(center)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    rows, doctors, centers, error = [], [], [], ""
+    try:
+        cursor.execute("SELECT code, name FROM doctors ORDER BY name")
+        doctors = [[str(r[0]), str(r[1] or r[0])] for r in cursor.fetchall()]
+        cursor.execute("""
+            SELECT DISTINCT COALESCE(p.center, p.collecting_center) FROM patients p
+            WHERE COALESCE(p.center, p.collecting_center) IS NOT NULL ORDER BY 1
+        """)
+        centers = [str(r[0]) for r in cursor.fetchall() if r[0]]
+        cursor.execute(f"""
+            SELECT t.id, COALESCE(t.test_code, ''), t.test_name, COALESCE(t.department, ''),
+                   COALESCE(pat.price_override, t.price, 0),
+                   p.id, p.title, p.name, p.age_years, p.gender, p.phone, p.created_at, p.manual_bill_no,
+                   COALESCE(d.name, p.doctor, 'Not Specified'),
+                   COALESCE(p.center, p.collecting_center, 'Main Branch'),
+                   CASE WHEN pat.saved_at IS NOT NULL THEN 1 ELSE 0 END
+            FROM patients p
+            JOIN patient_assigned_tests pat ON pat.patient_id = p.id
+            JOIN tests t ON t.id = pat.test_id
+            LEFT JOIN doctors d ON d.code = p.doctor
+            {where}
+            ORDER BY p.created_at DESC, p.id DESC
+        """, params)
+        for r in cursor.fetchall():
+            created = str(r[11] or "").replace("T", " ")
+            pid = int(r[5])
+            ref = f"{REF_PREFIX}-{pid:04d}" + (f" / {r[12]}" if r[12] else "")
+            rows.append({
+                "tid": r[0], "code": str(r[1]).strip(), "test": str(r[2] or "").strip(),
+                "dept": str(r[3]).strip() or "General", "price": float(r[4] or 0),
+                "pid": pid, "ref": ref, "patient": f"{r[6] or ''} {r[7] or ''}".strip(),
+                "age": r[8] if r[8] not in (None, "") else "", "gender": str(r[9] or ""), "phone": str(r[10] or ""),
+                "date": created[:10], "time": created[11:16],
+                "doctor": str(r[13] or ""), "center": str(r[14] or ""), "done": int(r[15] or 0),
+            })
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        conn.close()
+
+    payload = _json.dumps({"rows": rows, "doctors": doctors, "centers": centers,
+                           "f": {"preset": preset, "start": start_date, "end": end_date, "doctor": doctor, "center": center},
+                           "error": error, "today": today.isoformat()}).replace("</", "<\\/")
+    return HTMLResponse(_TESTCOUNT_TEMPLATE.replace("__DATA__", payload))
+
+
+_TESTCOUNT_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lab System - Test-wise Count</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<style>
+.tc{--p:var(--primary,#0f4c81);--tcc:var(--card,#fff);--tx:var(--text,#1e293b);--mu:var(--muted,#64748b);--bd:var(--border,#dbe4f0);--soft:var(--primary-soft,#eaf2fb);
+ max-width:1350px;margin:0 auto;padding:4px 4px 40px;color:var(--tx);font-family:'Segoe UI',system-ui,Arial,sans-serif;}
+.tc *{box-sizing:border-box;}
+.card3d{background:linear-gradient(160deg,var(--tcc),var(--soft));border:1px solid var(--bd);border-bottom:5px solid rgba(15,76,129,.22);border-radius:18px;
+ box-shadow:0 18px 28px -14px rgba(15,61,110,.3),inset 0 1px 0 rgba(255,255,255,.7);}
+.tc-filter{padding:14px 16px;margin-bottom:16px;}
+.tc-row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;}
+.tc-row+.tc-row{margin-top:12px;}
+.tc-f{display:flex;flex-direction:column;gap:4px;} .tc-f label{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.4px;color:var(--mu);}
+.tc-in,.tc-sel{height:40px;border:1px solid var(--bd);border-radius:11px;padding:0 12px;font-size:14px;background:var(--tcc);color:var(--tx);outline:none;font-family:inherit;box-shadow:inset 0 2px 4px rgba(15,23,42,.07);}
+.tc-in:focus,.tc-sel:focus{border-color:var(--p);box-shadow:0 0 0 3px rgba(15,76,129,.15);}
+.chips{display:flex;gap:7px;flex-wrap:wrap;}
+.chip{border:0;border-radius:99px;padding:7px 13px;font-weight:800;font-size:12.5px;cursor:pointer;color:#0f3d6e;font-family:inherit;background:linear-gradient(180deg,#fff,#e2e8f0);box-shadow:0 3px 0 #b6c2d4;}
+.chip.on{color:#fff;background:linear-gradient(180deg,#2f80ed,#0f4c81);box-shadow:0 3px 0 #0a3560;}
+.chip:active{transform:translateY(3px);box-shadow:none;}
+.btn{height:40px;border:0;border-radius:11px;padding:0 16px;font-weight:800;font-size:13.5px;cursor:pointer;color:#fff;font-family:inherit;display:inline-flex;align-items:center;gap:7px;background:linear-gradient(180deg,#2f80ed,#0f4c81);box-shadow:0 4px 0 #0a3560,0 7px 12px rgba(15,76,129,.28);}
+.btn:active{transform:translateY(4px);box-shadow:0 0 0 #0a3560;}
+.btn.green{background:linear-gradient(180deg,#22c55e,#15803d);box-shadow:0 4px 0 #0f5c2c,0 7px 12px rgba(22,163,74,.28);}
+.btn.gray{background:linear-gradient(180deg,#f8fafc,#e2e8f0);color:#334155;box-shadow:0 4px 0 #b6c2d4;}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:16px;perspective:1200px;}
+.kpi{padding:14px 18px;transform:rotateX(3deg);transition:.2s;} .kpi:hover{transform:rotateX(0) translateY(-4px);}
+.kpi b{display:block;font-size:26px;color:var(--p);font-weight:800;line-height:1.15;word-break:break-word;} .kpi span{font-size:11.5px;font-weight:800;color:var(--mu);text-transform:uppercase;letter-spacing:.5px;}
+.kpi small{display:block;color:var(--mu);font-size:12px;margin-top:2px;}
+.split{display:grid;grid-template-columns:380px minmax(0,1fr);gap:18px;align-items:start;}
+@media(max-width:1000px){.split{grid-template-columns:1fr;}}
+.list{padding:12px;position:sticky;top:8px;max-height:calc(100vh - 30px);display:flex;flex-direction:column;}
+.list-tools{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;} .list-tools .tc-in{flex:1;min-width:120px;} .list-tools .tc-sel{width:100%;}
+.items{overflow-y:auto;display:grid;gap:8px;padding:2px 4px 8px 2px;}
+.it{display:block;width:100%;text-align:left;border:1px solid var(--bd);border-bottom:4px solid #cbd5e1;border-radius:13px;padding:10px 12px;cursor:pointer;background:linear-gradient(180deg,var(--tcc),#f1f5f9);color:var(--tx);font-family:inherit;transition:transform .12s,box-shadow .12s;box-shadow:0 6px 10px -6px rgba(15,23,42,.25);}
+.it:hover{transform:translateY(-2px);}
+.it.on{border-color:#2563eb;border-bottom-color:#1d4ed8;background:linear-gradient(180deg,#eff6ff,#dbeafe);}
+.it-h{display:flex;align-items:center;gap:8px;} .it-n{font-weight:800;font-size:13.5px;flex:1;min-width:0;} .it-c{font-weight:800;font-size:18px;color:var(--p);}
+.it-code{font-size:10.5px;font-weight:800;background:var(--soft);color:var(--p);border-radius:6px;padding:1px 7px;}
+.it-s{display:flex;justify-content:space-between;font-size:11.5px;color:var(--mu);margin-top:3px;}
+.bar{height:5px;border-radius:99px;background:#e2e8f0;margin-top:6px;overflow:hidden;} .bar i{display:block;height:100%;background:linear-gradient(90deg,#60a5fa,#2563eb);border-radius:99px;}
+.detail{padding:18px;min-height:300px;}
+.dh{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start;justify-content:space-between;margin-bottom:12px;}
+.dh h2{margin:0;font-size:21px;color:var(--p);} .dh small{color:var(--mu);font-weight:700;}
+.mini{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px;}
+.mini div{border:1px solid var(--bd);border-radius:12px;padding:9px 12px;background:var(--tcc);box-shadow:inset 0 -3px 0 rgba(15,76,129,.1);} .mini b{display:block;font-size:17px;color:var(--p);} .mini span{font-size:11px;color:var(--mu);font-weight:800;text-transform:uppercase;}
+.trend{display:flex;align-items:flex-end;gap:3px;height:70px;padding:6px 4px 0;border:1px dashed var(--bd);border-radius:12px;margin-bottom:14px;overflow-x:auto;}
+.trend i{flex:1 0 8px;max-width:26px;min-height:3px;border-radius:4px 4px 0 0;background:linear-gradient(180deg,#60a5fa,#2563eb);position:relative;}
+.dt-tools{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;align-items:center;} .dt-tools .tc-in{flex:1;min-width:180px;}
+.dt-wrap{overflow-x:auto;}
+table.dt{width:100%;border-collapse:collapse;font-size:13px;}
+.dt th{text-align:left;padding:9px 10px;font-size:11.5px;text-transform:uppercase;letter-spacing:.4px;color:var(--mu);background:var(--soft);border-bottom:2px solid var(--bd);white-space:nowrap;cursor:pointer;user-select:none;}
+.dt th:hover{color:var(--p);} .dt td{padding:8px 10px;border-bottom:1px solid var(--bd);vertical-align:middle;}
+.dt td.r,.dt th.r{text-align:right;} .dt td.nm{font-weight:700;}
+.dt tfoot td{font-weight:800;background:var(--soft);border-top:2px solid var(--bd);}
+.tag{display:inline-block;border-radius:99px;padding:2px 9px;font-size:11px;font-weight:800;} .tag.ok{background:#dcfce7;color:#166534;} .tag.pend{background:#fef3c7;color:#92400e;}
+.empty{padding:40px;text-align:center;color:var(--mu);}
+.err{background:#fee2e2;color:#991b1b;padding:10px 14px;border-radius:12px;font-weight:700;margin-bottom:14px;}
+/* ---- standard flat look (overrides the older 3D styling) ---- */
+.card3d{background:var(--tcc);border:1px solid var(--bd);border-radius:12px;box-shadow:0 2px 10px rgba(13,71,161,.06);}
+.tc-filter{padding:10px 14px;margin-bottom:12px;}
+.tc-row{gap:8px;} .tc-row+.tc-row{margin-top:8px;}
+.tc-f label{font-size:10.5px;}
+.tc-in,.tc-sel{height:34px;border-radius:8px;padding:0 10px;font-size:13px;box-shadow:none;}
+.tc-in:focus,.tc-sel:focus{box-shadow:0 0 0 3px var(--soft);}
+.chip{padding:0 12px;height:28px;border-radius:8px;font-size:12px;font-weight:700;background:var(--tcc);color:var(--tx);border:1px solid var(--bd);box-shadow:none;}
+.chip:hover{background:var(--soft);} .chip.on{background:var(--p);color:#fff;border-color:var(--p);box-shadow:none;} .chip:active{transform:none;}
+.btn,.btn.green,.btn.gray{height:34px;border-radius:8px;padding:0 14px;font-size:13px;font-weight:700;box-shadow:none;background:var(--p);color:#fff;}
+.btn:hover{filter:brightness(1.1);} .btn:active{transform:none;box-shadow:none;}
+.btn.green{background:#16a34a;} .btn.gray{background:var(--tcc);color:var(--tx);border:1px solid var(--bd);} .btn.gray:hover{background:var(--soft);filter:none;}
+.kpis{gap:8px;margin-bottom:12px;perspective:none;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));}
+.kpi{padding:9px 14px;transform:none !important;} .kpi b{font-size:19px;} .kpi span{font-size:10.5px;} .kpi small{font-size:11px;margin-top:0;}
+.split{grid-template-columns:320px minmax(0,1fr);gap:12px;}
+.list{padding:10px;}
+.it{border:1px solid var(--bd);border-radius:10px;padding:7px 10px;background:var(--tcc);box-shadow:none;}
+.it:hover{transform:none;border-color:var(--p);}
+.it.on{border-color:var(--p);background:var(--soft);}
+.it-n{font-size:13px;} .it-c{font-size:16px;}
+.bar{height:4px;} .bar i{background:var(--p);}
+.detail{padding:14px;}
+.dh h2{font-size:17px;}
+.mini div{border-radius:8px;padding:6px 10px;box-shadow:none;background:var(--soft);border-color:transparent;} .mini b{font-size:15px;}
+.trend{height:54px;border-radius:8px;}
+.trend i{background:var(--p);opacity:.75;}
+.dt th{padding:7px 8px;font-size:11px;background:var(--p);color:#fff;border-bottom:0;}
+.dt th:hover{color:#fff;opacity:.85;}
+.dt td{padding:5px 8px;}
+.dt tbody tr:hover td{background:var(--soft);}
+.dt td:nth-child(2){white-space:nowrap;}
+.err{border-radius:8px;}
+.printonly{display:none;}
+@page{size:A4;margin:12mm;}
+@media print{
+ .ms-page-titlebar,.noprint,.tc-filter,.kpis,.list{display:none !important;}
+ .tc{max-width:none;padding:0;} .split{display:block;} .card3d{border:0;box-shadow:none;background:none;border-radius:0;}
+ .printonly{display:block;} .detail{padding:0;} body.ps .detail{display:none !important;} body.pd #psum{display:none !important;}
+ .dt th{background:#eee !important;color:#000;-webkit-print-color-adjust:exact;print-color-adjust:exact;} .dt td{border-bottom:.5px solid #999;padding:3px 6px;color:#000;} .dt tr{break-inside:avoid;}
+ .dt thead{display:table-header-group;} .mini div{box-shadow:none;} .trend{display:none;} .tag{border:1px solid #999;background:none !important;color:#000 !important;}
+}
+</style></head><body>
+<div class="tc" id="tc">
+ <div id="errbox"></div>
+ <form class="card3d tc-filter noprint" id="ff" method="get" action="/reports">
+  <input type="hidden" name="report_type" value="test"><input type="hidden" name="preset" id="fPreset">
+  <div class="tc-row"><div class="tc-f" style="flex:1"><label>Quick range</label><div class="chips" id="chips"></div></div></div>
+  <div class="tc-row">
+   <div class="tc-f"><label>From</label><input class="tc-in" type="date" name="start_date" id="fStart"></div>
+   <div class="tc-f"><label>To</label><input class="tc-in" type="date" name="end_date" id="fEnd"></div>
+   <div class="tc-f"><label>Doctor</label><select class="tc-sel" name="doctor" id="fDoc"><option value="all">All doctors</option></select></div>
+   <div class="tc-f"><label>Center</label><select class="tc-sel" name="center" id="fCen"><option value="all">All centers</option></select></div>
+   <button class="btn" type="submit"><i class="fa-solid fa-filter"></i> Apply</button>
+   <span style="flex:1"></span>
+   <button class="btn gray" type="button" id="bPs"><i class="fa-solid fa-print"></i> Print summary</button>
+   <button class="btn green" type="button" id="bCsvAll"><i class="fa-solid fa-file-csv"></i> Export all</button>
+  </div>
+ </form>
+ <div class="kpis noprint" id="kpis"></div>
+ <div class="split">
+  <aside class="card3d list noprint">
+   <div class="list-tools">
+    <input class="tc-in" id="q" type="search" placeholder="Search test or code..." autocomplete="off">
+    <select class="tc-sel" id="dept"><option value="">All departments</option></select>
+    <select class="tc-sel" id="sort"><option value="count">Most performed first</option><option value="rev">Highest revenue first</option><option value="name">Name A-Z</option></select>
+   </div>
+   <div class="items" id="items"></div>
+  </aside>
+  <section class="card3d detail" id="detail"></section>
+ </div>
+ <div id="psum" class="printonly"></div>
+</div>
+<script>
+(function(){
+ var D=__DATA__, ROWS=D.rows, $=function(i){return document.getElementById(i);};
+ var money=function(n){return Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});};
+ var esc=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
+ if(D.error){$('errbox').innerHTML='<div class="err">Could not load data: '+esc(D.error)+'</div>';}
+ // ---- filter form
+ D.doctors.forEach(function(d){var o=document.createElement('option');o.value=d[0];o.textContent=d[1];$('fDoc').appendChild(o);});
+ D.centers.forEach(function(c){var o=document.createElement('option');o.value=c;o.textContent=c;$('fCen').appendChild(o);});
+ $('fStart').value=D.f.start;$('fEnd').value=D.f.end;$('fDoc').value=D.f.doctor;$('fCen').value=D.f.center;$('fPreset').value=D.f.preset||'custom';
+ function iso(d){var m=d.getMonth()+1,dd=d.getDate();return d.getFullYear()+'-'+(m<10?'0':'')+m+'-'+(dd<10?'0':'')+dd;}
+ var T=new Date(D.today+'T00:00:00');
+ var PRE=[['today','Today',function(){return [T,T];}],
+  ['yesterday','Yesterday',function(){var y=new Date(T);y.setDate(y.getDate()-1);return [y,y];}],
+  ['week','This week',function(){var s=new Date(T);s.setDate(s.getDate()-((s.getDay()+6)%7));return [s,T];}],
+  ['this_month','This month',function(){return [new Date(T.getFullYear(),T.getMonth(),1),T];}],
+  ['last_month','Last month',function(){return [new Date(T.getFullYear(),T.getMonth()-1,1),new Date(T.getFullYear(),T.getMonth(),0)];}],
+  ['d30','Last 30 days',function(){var s=new Date(T);s.setDate(s.getDate()-29);return [s,T];}],
+  ['year','This year',function(){return [new Date(T.getFullYear(),0,1),T];}],
+  ['all','All time',null]];
+ PRE.forEach(function(p){var b=document.createElement('button');b.type='button';b.className='chip'+(D.f.preset===p[0]?' on':'');b.textContent=p[1];
+  b.onclick=function(){$('fPreset').value=p[0];if(p[2]){var r=p[2]();$('fStart').value=iso(r[0]);$('fEnd').value=iso(r[1]);}else{$('fStart').value='';$('fEnd').value='';}$('ff').submit();};$('chips').appendChild(b);});
+ ['fStart','fEnd'].forEach(function(i){$(i).addEventListener('change',function(){$('fPreset').value='custom';});});
+ // ---- aggregate
+ var depts=Array.from(new Set(ROWS.map(function(r){return r.dept;}))).sort();
+ depts.forEach(function(d){var o=document.createElement('option');o.value=d;o.textContent=d;$('dept').appendChild(o);});
+ var G={}; ROWS.forEach(function(r){var g=G[r.tid]||(G[r.tid]={tid:r.tid,code:r.code,name:r.test,dept:r.dept,rows:[],rev:0});g.rows.push(r);g.rev+=r.price;});
+ var LIST=Object.keys(G).map(function(k){return G[k];});
+ var sel='all', dq='', dsort={k:'date',d:-1};
+ var totalCount=ROWS.length, totalRev=ROWS.reduce(function(a,r){return a+r.price;},0), maxCount=LIST.reduce(function(a,g){return Math.max(a,g.rows.length);},1);
+ function kpis(){
+  var top=LIST.slice().sort(function(a,b){return b.rows.length-a.rows.length;})[0];
+  var pts=new Set(ROWS.map(function(r){return r.pid;})).size;
+  $('kpis').innerHTML=[['Tests performed',totalCount,''],['Different tests',LIST.length,''],['Patients',pts,''],['Revenue (LKR)',money(totalRev),''],['Most performed',top?esc(top.name):'-',top?top.rows.length+' times':'']]
+   .map(function(k){return '<div class="card3d kpi"><span>'+k[0]+'</span><b>'+k[1]+'</b>'+(k[2]?'<small>'+k[2]+'</small>':'')+'</div>';}).join('');
+ }
+ function visible(){
+  var q=$('q').value.trim().toLowerCase(),d=$('dept').value,s=$('sort').value;
+  var l=LIST.filter(function(g){return (!d||g.dept===d)&&(!q||(g.name+' '+g.code).toLowerCase().indexOf(q)>-1);});
+  l.sort(function(a,b){return s==='name'?a.name.localeCompare(b.name):s==='rev'?b.rev-a.rev:(b.rows.length-a.rows.length)||a.name.localeCompare(b.name);});
+  return l;
+ }
+ function renderList(){
+  var l=visible(),h='';
+  h+='<button type="button" class="it'+(sel==='all'?' on':'')+'" data-t="all"><div class="it-h"><span class="it-n"><i class="fa-solid fa-layer-group"></i> All tests</span><span class="it-c">'+totalCount+'</span></div><div class="it-s"><span>'+LIST.length+' different tests</span><span>Rs. '+money(totalRev)+'</span></div></button>';
+  l.forEach(function(g){
+   h+='<button type="button" class="it'+(String(sel)===String(g.tid)?' on':'')+'" data-t="'+g.tid+'"><div class="it-h"><span class="it-n">'+esc(g.name)+'</span>'+(g.code?'<span class="it-code">'+esc(g.code)+'</span>':'')+'<span class="it-c">'+g.rows.length+'</span></div>'+
+    '<div class="it-s"><span>'+esc(g.dept)+'</span><span>Rs. '+money(g.rev)+'</span></div><div class="bar"><i style="width:'+Math.round(g.rows.length*100/maxCount)+'%"></i></div></button>';
+  });
+  if(!l.length)h+='<div class="empty">No tests match.</div>';
+  $('items').innerHTML=h;
+  Array.prototype.forEach.call($('items').querySelectorAll('.it'),function(b){b.onclick=function(){var t=b.getAttribute('data-t');sel=t==='all'?'all':Number(t);dq='';renderList();renderDetail();};});
+ }
+ var COLS=[['date','Date'],['ref','Invoice / Lab No'],['patient','Patient'],['age','Age / Sex'],['doctor','Doctor'],['center','Center'],['price','Price (LKR)','r'],['done','Status']];
+ function currentRows(){
+  var rs=sel==='all'?visible().reduce(function(a,g){return a.concat(g.rows);},[]):(G[sel]?G[sel].rows:[]);
+  if(sel==='all'&&!$('q').value&&!$('dept').value)rs=ROWS;
+  return rs;
+ }
+ function renderDetail(){
+  var rs=currentRows(), one=sel!=='all'&&G[sel], g=one?G[sel]:null;
+  var q=dq.toLowerCase();
+  var shown=rs.filter(function(r){return !q||(r.patient+' '+r.ref+' '+r.doctor+' '+r.center+' '+r.test+' '+r.phone).toLowerCase().indexOf(q)>-1;});
+  shown=shown.slice().sort(function(a,b){var k=dsort.k,x=a[k],y=b[k];if(k==='date'){x=a.date+a.time;y=b.date+b.time;}
+   var c=(typeof x==='number'&&typeof y==='number')?x-y:String(x).localeCompare(String(y));return c*dsort.d;});
+  var rev=shown.reduce(function(a,r){return a+r.price;},0), done=shown.filter(function(r){return r.done;}).length;
+  var days={}; shown.forEach(function(r){days[r.date]=(days[r.date]||0)+1;});
+  var dk=Object.keys(days).sort(), mx=Math.max.apply(null,dk.map(function(k){return days[k];}).concat([1]));
+  var title=one?esc(g.name):'All tests', sub=one?((g.code?esc(g.code)+' &middot; ':'')+esc(g.dept)):(visible().length+' tests listed');
+  var h='<div class="dh"><div><h2>'+title+'</h2><small>'+sub+'</small></div><div class="noprint" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn gray" id="bPd" type="button"><i class="fa-solid fa-print"></i> Print</button><button class="btn green" id="bCsv" type="button"><i class="fa-solid fa-file-csv"></i> Export CSV</button></div></div>';
+  h+='<div class="mini"><div><b>'+shown.length+'</b><span>Times performed</span></div><div><b>'+money(rev)+'</b><span>Revenue (LKR)</span></div><div><b>'+(shown.length?money(rev/shown.length):'0.00')+'</b><span>Average price</span></div><div><b>'+done+' / '+(shown.length-done)+'</b><span>Reported / Pending</span></div><div><b>'+(dk.length?esc(dk[0])+(dk.length>1?' &rarr; '+esc(dk[dk.length-1]):''):'-')+'</b><span>Period</span></div></div>';
+  if(dk.length>1){h+='<div class="trend noprint" title="Tests per day">'+dk.map(function(k){return '<i style="height:'+Math.max(4,Math.round(days[k]*60/mx))+'px" title="'+esc(k)+': '+days[k]+'"></i>';}).join('')+'</div>';}
+  h+='<div class="dt-tools noprint"><input class="tc-in" id="dq" type="search" placeholder="Search patient, invoice, doctor, center..." value="'+esc(dq)+'" autocomplete="off"></div>';
+  var cols=COLS.slice(); if(!one)cols.splice(1,0,['test','Test']);
+  h+='<div class="dt-wrap"><table class="dt"><thead><tr><th class="r" style="width:40px;cursor:default">#</th>'+cols.map(function(c){return '<th class="'+(c[2]||'')+'" data-k="'+c[0]+'">'+c[1]+(dsort.k===c[0]?(dsort.d>0?' &#9650;':' &#9660;'):'')+'</th>';}).join('')+'</tr></thead><tbody>';
+  shown.forEach(function(r,i){
+   h+='<tr><td class="r" style="color:var(--mu)">'+(i+1)+'</td><td>'+esc(r.date)+' <small style="color:var(--mu)">'+esc(r.time)+'</small></td>'+(one?'':'<td class="nm">'+esc(r.test)+'</td>')+
+    '<td>'+esc(r.ref)+'</td><td class="nm">'+esc(r.patient)+'</td><td>'+esc((r.age!==''?r.age+'y':'')+(r.gender?' / '+r.gender.charAt(0):''))+'</td><td>'+esc(r.doctor)+'</td><td>'+esc(r.center)+'</td><td class="r">'+money(r.price)+'</td><td><span class="tag '+(r.done?'ok':'pend')+'">'+(r.done?'Reported':'Pending')+'</span></td></tr>';
+  });
+  if(!shown.length)h+='<tr><td colspan="'+(cols.length+1)+'" class="empty">No records for the selected filters.</td></tr>';
+  h+='</tbody><tfoot><tr><td colspan="'+(cols.length-1)+'" class="r">TOTAL &mdash; '+shown.length+' record(s)</td><td class="r">'+money(rev)+'</td><td></td></tr></tfoot></table></div>';
+  $('detail').innerHTML=h;
+  var dqi=$('dq'); dqi.addEventListener('input',function(){dq=dqi.value;var pos=dqi.selectionStart;renderDetail();var n=$('dq');n.focus();try{n.setSelectionRange(pos,pos);}catch(e){}});
+  Array.prototype.forEach.call($('detail').querySelectorAll('th[data-k]'),function(th){th.onclick=function(){var k=th.getAttribute('data-k');dsort=dsort.k===k?{k:k,d:-dsort.d}:{k:k,d:(k==='price'?-1:1)};renderDetail();};});
+  $('bPd').onclick=function(){document.body.classList.remove('ps');document.body.classList.add('pd');window.print();};
+  $('bCsv').onclick=function(){csv(shown,one?g.name:'all-tests');};
+ }
+ function csv(rs,name){
+  var head=['Date','Time','Test','Code','Invoice / Lab No','Patient','Age','Gender','Phone','Doctor','Center','Price (LKR)','Status'];
+  var q=function(v){v=String(v==null?'':v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
+  var lines=[head.join(',')].concat(rs.map(function(r){return [r.date,r.time,r.test,r.code,r.ref,r.patient,r.age,r.gender,r.phone,r.doctor,r.center,r.price.toFixed(2),r.done?'Reported':'Pending'].map(q).join(',');}));
+  var blob=new Blob(['﻿'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='test-wise-'+String(name).replace(/[^A-Za-z0-9_-]+/g,'_')+'-'+D.today+'.csv';document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},500);
+ }
+ function summaryPrint(){
+  var l=LIST.slice().sort(function(a,b){return b.rows.length-a.rows.length||a.name.localeCompare(b.name);});
+  var range=D.f.start||D.f.end?(D.f.start||'...')+' to '+(D.f.end||'...'):'All time';
+  var h='<div style="border-bottom:2px solid #000;padding-bottom:8px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:flex-end"><div><h2 style="margin:0">Test-wise Count Report</h2><small>'+esc(range)+' &middot; cancelled bills excluded</small></div><b>MEDISTAR MEDICAL LABORATORY</b></div>';
+  h+='<table class="dt"><thead><tr><th>#</th><th>Code</th><th>Test</th><th>Department</th><th class="r">Times performed</th><th class="r">Revenue (LKR)</th></tr></thead><tbody>';
+  l.forEach(function(g,i){h+='<tr><td>'+(i+1)+'</td><td>'+esc(g.code||'-')+'</td><td><b>'+esc(g.name)+'</b></td><td>'+esc(g.dept)+'</td><td class="r">'+g.rows.length+'</td><td class="r">'+money(g.rev)+'</td></tr>';});
+  h+='</tbody><tfoot><tr><td colspan="4" class="r">TOTAL</td><td class="r">'+totalCount+'</td><td class="r">'+money(totalRev)+'</td></tr></tfoot></table>';
+  $('psum').innerHTML=h;
+ }
+ $('bPs').onclick=function(){summaryPrint();document.body.classList.remove('pd');document.body.classList.add('ps');window.print();};
+ $('bCsvAll').onclick=function(){csv(ROWS,'all-tests');};
+ ['q','dept','sort'].forEach(function(i){$(i).addEventListener(i==='q'?'input':'change',function(){renderList();if(sel==='all')renderDetail();});});
+ window.addEventListener('afterprint',function(){document.body.classList.remove('ps','pd');});
+ kpis();renderList();renderDetail();
+})();
+</script>
+</body></html>
+"""
+
+
 
 # -------------------------------------------------------------
 # 2. REPORTS & ANALYTICS PAGE
@@ -4353,6 +5853,12 @@ def reports_page(request: Request, start_date: str = "", end_date: str = "", rep
     current_user = get_current_user(request)
     if not (user_can(request, "can_view_reports") or user_can(request, "reports")):
         return render_locked_page("Reports & Analytics")
+
+    if report_type == "pricelist":
+        return _render_pricelist_page(request)
+
+    if report_type == "test":
+        return _render_test_count_page(request)
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4505,6 +6011,7 @@ def reports_page(request: Request, start_date: str = "", end_date: str = "", rep
             table {{ width: 100%; border-collapse: collapse; }}
             th {{ padding: 10px; font-size: 13px; color: var(--text-muted); text-align: left; border-bottom: 2px solid var(--border-color); }}
             
+            {_RPT_FLAT_CSS}
             @media print {{
                 .no-print {{ display: none !important; }}
                 body {{ background: white; color: black; }}
@@ -4515,7 +6022,7 @@ def reports_page(request: Request, start_date: str = "", end_date: str = "", rep
     <body>
         <div class="header no-print">
             <div>
-                <h2>MEDISTAR MEDICAL LABORATORY - REPORTS</h2>
+                <!-- Page title is supplied by the shared application shell. -->
             </div>
             <div>
                 <a href="/reports/sales-analytics" class="btn-secondary" style="padding: 6px 14px; font-size: 13px; background:#27ae60; margin-right:8px;">💰 Sales & Financial Analytics</a>
@@ -4531,6 +6038,7 @@ def reports_page(request: Request, start_date: str = "", end_date: str = "", rep
                         <option value="sales" {'selected' if report_type == 'sales' else ''}>📊 Detailed Sales / Patient Report</option>
                         <option value="doctor" {'selected' if report_type == 'doctor' else ''}>👨‍⚕️ Doctor-wise Performance</option>
                         <option value="center" {'selected' if report_type == 'center' else ''}>🏥 Center-wise Report</option>
+                        <option value="test" {'selected' if report_type == 'test' else ''}>🧪 Test-wise Count</option>
                         <option value="pricelist" {'selected' if report_type == 'pricelist' else ''}>💲 Test Price List</option>
                     </select>
                 </div>
@@ -4628,6 +6136,103 @@ def _ensure_patients_dashboard_schema(conn, cursor):
         return test_code_col
 
 
+# -------------------------------------------------------------
+# Patients dashboard ("Test Results & Print") - shared look & feel.
+# Everything is scoped under `.pd` and built on the shell's theme
+# variables (--card, --text, --muted, --border, --primary,
+# --primary-soft) so Classic Blue / Dark / Emerald all keep working.
+# Presentation only: no query, route, form field or link changed.
+# -------------------------------------------------------------
+_PD_CSS = """
+body { font-family: 'Inter','Segoe UI',Arial,sans-serif; background: #f4f7fb; padding: 24px; margin: 0; }
+.pd { --pd-ok:#27ae60; --pd-wait:#e74c3c; --pd-danger:#c62828; font-size: 13.5px;
+      background: var(--card,#fff); color: var(--text,#12296b); border: 1px solid var(--border,#e3eaf6);
+      border-radius: 12px; box-shadow: var(--shadow,0 4px 15px rgba(0,0,0,.08)); padding: 20px 22px;
+      display: flex; flex-direction: column; gap: 14px; box-sizing: border-box; }
+.pd *, .pd *::before, .pd *::after { box-sizing: border-box; }
+.pd a { text-decoration: none; }
+.pd-muted { color: var(--muted,#6b7a99); font-size: 12.5px; }
+.pd-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.pd-tab { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 8px;
+          font-size: 13px; font-weight: 700; border: 1px solid var(--primary,#0d47a1); color: var(--primary,#0d47a1); background: var(--card,#fff); }
+.pd-tab:hover { background: var(--primary-soft,#dce8fb); }
+.pd-tab.is-on { background: var(--primary,#0d47a1); color: var(--card,#fff); }
+.pd-tab.pd-tab-danger { color: var(--pd-danger); border-color: var(--pd-danger); }
+.pd-tab.pd-tab-danger:hover { background: rgba(198,40,40,.08); }
+.pd-tab.pd-tab-danger.is-on { background: var(--pd-danger); color: #fff; }
+.pd-notice { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 8px; font-weight: 700; font-size: 13px; }
+.pd-notice.ok { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
+.pd-notice.bad { background: #fdecea; color: #c0392b; border: 1px solid #f5c6cb; }
+.pd-filter { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 14px; border-radius: 8px;
+             background: var(--primary-soft,#dce8fb); border: 1px solid var(--border,#e3eaf6); }
+.pd-field { display: flex; flex-direction: column; gap: 5px; flex: 1 1 160px; min-width: 0; }
+.pd-field.grow { flex: 2 1 240px; }
+.pd-field label { font-size: 12px; font-weight: 700; color: var(--text,#12296b); }
+.pd-field input { height: 38px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border,#cbd5e1); background: var(--card,#fff);
+                  color: var(--text,#12296b); font-size: 13.5px; font-family: inherit; width: 100%; outline: none; }
+.pd-field input:focus { border-color: var(--primary,#0d47a1); box-shadow: 0 0 0 2px rgba(25,118,210,.25); }
+.pd-actions { display: flex; gap: 8px; }
+.pd-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 38px; padding: 0 16px; border-radius: 6px;
+          font-size: 13px; font-weight: 700; cursor: pointer; border: 1px solid var(--border,#cbd5e1); background: var(--card,#fff);
+          color: var(--text,#12296b); font-family: inherit; }
+.pd-btn:hover { filter: brightness(.96); }
+.pd-btn-primary { background: var(--primary,#0d47a1); color: var(--card,#fff); border-color: var(--primary,#0d47a1); }
+.pd-btn-primary:hover { filter: brightness(1.12); }
+.pd-btn-danger { background: var(--pd-danger); color: #fff; border-color: var(--pd-danger); height: 32px; padding: 0 12px; font-size: 12.5px; }
+.pd-btn-sm { height: 34px; padding: 0 14px; }
+.pd-tablewrap { overflow-x: auto; border: 1px solid var(--border,#e3eaf6); border-radius: 8px; }
+.pd-table { width: 100%; border-collapse: collapse; text-align: left; min-width: 760px; }
+.pd-table th { white-space: nowrap; padding: 11px 14px; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; font-weight: 700;
+               background: var(--primary,#0d47a1); color: var(--card,#fff); }
+.pd-table td { padding: 10px 14px; border-top: 1px solid var(--border,#e3eaf6); font-size: 13.5px; color: var(--text,#12296b); vertical-align: middle; }
+.pd-table tbody tr:nth-child(even) { background: rgba(13,71,161,.025); }
+.pd-table tbody tr:hover { background: var(--primary-soft,#dce8fb); }
+.pd-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.pd-ref { font-weight: 800; color: var(--primary,#0d47a1); white-space: nowrap; }
+.pd-name { font-weight: 600; }
+.pd-tests { color: var(--text,#12296b); line-height: 1.3; }
+.pd-chip { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 700; letter-spacing: .2px; line-height: 1.5;
+  color: var(--primary,#0d47a1); background: var(--primary-soft,#e8f1fb); border: 1px solid var(--border,#c9dcf3); white-space: nowrap; }
+.pd-date { white-space: nowrap; }
+.pd-date small { display: block; color: var(--muted,#6b7a99); font-size: 11.5px; }
+.pd-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 4px; font-size: 12px; font-weight: 700; color: #fff; white-space: nowrap; }
+.pd-ok { background: var(--pd-ok); }
+.pd-wait { background: var(--pd-wait); }
+.pd-badge:hover { filter: brightness(1.08); }
+.pd-empty td { text-align: center; padding: 28px 14px; color: var(--muted,#6b7a99); }
+.pd-pager { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+@media (max-width: 640px) { body { padding: 8px; } .pd { padding: 14px; } }
+"""
+
+
+def _pd_fmt_dt(raw):
+    """Turns a stored created_at value into ('01 Dec 2026', '03:10 AM').
+    Shows the stored wall-clock time as-is (no timezone conversion) and
+    falls back to the raw text if it cannot be parsed."""
+    text = str(raw or "").strip()
+    if not text:
+        return "N/A", ""
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.strftime("%d %b %Y"), dt.strftime("%I:%M %p")
+    except Exception:
+        pass
+    parts = text.replace("T", " ").split()
+    return (parts[0] if parts else text), (parts[1][:5] if len(parts) > 1 else "")
+
+
+def _pd_tabs(active):
+    """The Active Patients / Cancel Bills tab switcher (same links as before)."""
+    a_on = " is-on" if active == "active" else ""
+    c_on = " is-on" if active == "cancel" else ""
+    return (
+        '<div class="pd-tabs">'
+        f'<a class="pd-tab{a_on}" href="/patients-dashboard"><i class="fa-solid fa-users"></i> Active Patients</a>'
+        f'<a class="pd-tab pd-tab-danger{c_on}" href="/patients-dashboard?tab=cancel_bills"><i class="fa-solid fa-ban"></i> Cancel Bills</a>'
+        '</div>'
+    )
+
+
 def _render_cancel_bills_tab(conn, cursor, search, msg):
     """Renders the dedicated 'Cancel Bills' tab: a list of ACTIVE
     (not yet cancelled) bills with a Cancel Bill action per row, plus a
@@ -4638,9 +6243,14 @@ def _render_cancel_bills_tab(conn, cursor, search, msg):
     where_params = []
 
     if search and search.strip():
-        search_term = f"%{search.strip()}%"
-        where_sql += " AND (p.name LIKE ? OR p.manual_bill_no LIKE ? OR CAST(p.id AS TEXT) LIKE ?)"
-        where_params.extend([search_term, search_term, search_term])
+        search_term = f"%{_norm_scan(search)}%"
+        if _ref_id(search) is not None:
+            where_sql += " AND p.id = ?"
+            where_params.append(_ref_id(search))
+        else:
+            _pc, _pp = _phone_sql_clause("p.phone", search)
+            where_sql += " AND (p.name LIKE ? OR p.manual_bill_no LIKE ? OR CAST(p.id AS TEXT) LIKE ?" + _pc + ")"
+            where_params.extend([search_term, search_term, search_term] + ([_pp] if _pp else []))
 
     try:
         cursor.execute(f"""
@@ -4666,36 +6276,38 @@ def _render_cancel_bills_tab(conn, cursor, search, msg):
     for r in rows:
         p_id = r["patient_id"]
         p_name = f"{(r['title'] or '').strip()} {(r['name'] or '').strip()}".strip()
-        ref_no = f"MED-{p_id:04d}"
+        ref_no = f"{REF_PREFIX}-{p_id:04d}"
         manual_bill_no = str(r["manual_bill_no"] or "").strip()
         display_ref_no = f"{ref_no} / {manual_bill_no}" if manual_bill_no else ref_no
-        date_str = str(r["created_at"] or "N/A")
+        d_txt, t_txt = _pd_fmt_dt(r["created_at"])
+        when_txt = f"{d_txt} &middot; {t_txt}" if t_txt else d_txt
         amount = r["amount"] or 0
+        # The confirm() text is built for a JS string literal inside an HTML
+        # attribute, so it is escaped for both.
+        confirm_ref = html.escape(display_ref_no.replace("\\", "\\\\").replace("'", "\\'"), quote=True)
         rows_html += f"""
-        <tr style="border-bottom: 1px solid #eee; background: #fff;" onmouseover="this.style.background='#f9f9f9'" onmouseout="this.style.background='#fff'">
-            <td style="padding: 12px 15px; color: #64748b; font-size: 13px;">{date_str}</td>
-            <td style="padding: 12px 15px; font-weight: bold; color: #0f4c81;">{display_ref_no}</td>
-            <td style="padding: 12px 15px; color: #333; font-weight: 500;">{p_name}</td>
-            <td style="padding: 12px 15px; color: #475569;">{r['doctor_name']}</td>
-            <td style="padding: 12px 15px; color: #475569;">{r['center_name']}</td>
-            <td style="padding: 12px 15px; color: #475569; text-align:right;">{amount:,.2f}</td>
-            <td style="padding: 12px 15px;">
+        <tr>
+            <td class="pd-muted">{when_txt}</td>
+            <td><b style="color: var(--primary,#0d47a1);">{html.escape(display_ref_no)}</b></td>
+            <td><b>{html.escape(p_name)}</b></td>
+            <td>{html.escape(str(r['doctor_name']))}</td>
+            <td>{html.escape(str(r['center_name']))}</td>
+            <td class="num">{amount:,.2f}</td>
+            <td>
                 <form method="post" action="/invoices/{p_id}/cancel" style="margin:0;"
-                      onsubmit="return confirm('Are you sure you want to cancel Bill {display_ref_no}? This will permanently remove it from active reports.');">
-                    <button type="submit" style="background:#b91c1c; color:#fff; border:none; padding:7px 14px; border-radius:6px; font-size:12.5px; font-weight:700; cursor:pointer;">🚫 Cancel Bill</button>
+                      onsubmit="return confirm('Are you sure you want to cancel Bill {confirm_ref}? This will permanently remove it from active reports.');">
+                    <button type="submit" class="pd-btn pd-btn-danger"><i class="fa-solid fa-ban"></i> Cancel Bill</button>
                 </form>
             </td>
         </tr>"""
 
     if not rows_html:
-        rows_html = """<tr><td colspan="7" style="text-align:center; padding:30px; color:#666; font-size:14px;">No active bills found.</td></tr>"""
+        rows_html = """<tr><td colspan="7" style="text-align:center; padding:36px;" class="pd-muted">No active bills found.</td></tr>"""
 
     msg_html = ""
     if msg:
         msg_html = f"""
-        <div style="background:#dcfce7; border:1px solid #86efac; color:#15803d; padding:12px 18px; border-radius:8px; margin-bottom:16px; font-weight:bold; display:flex; align-items:center; gap:10px;">
-            <i class="fa-solid fa-circle-check"></i> {html.escape(msg)}
-        </div>
+        <div class="pd-notice ok"><i class="fa-solid fa-circle-check"></i> {html.escape(msg)}</div>
         """
 
     return HTMLResponse(content=f"""
@@ -4704,57 +6316,327 @@ def _render_cancel_bills_tab(conn, cursor, search, msg):
     <head>
         <title>Cancel Bills - Patients Dashboard</title>
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 30px; margin: 0; }}
-            .container {{ max-width: 1250px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }}
-            h2 {{ color: #0f4c81; margin-top: 0; font-size: 22px; margin-bottom: 20px; }}
-            .filter-card {{ background: #f8fafc; padding: 16px; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 20px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }}
-            .filter-card input {{ padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; outline: none; min-width: 280px; }}
-            .btn-search {{ background: #0f4c81; color: white; border: none; padding: 10px 22px; font-size: 14px; border-radius: 6px; cursor: pointer; font-weight: bold; }}
-            .btn-reset {{ background: #e2e8f0; color: #334155; border: none; padding: 10px 15px; font-size: 14px; border-radius: 6px; cursor: pointer; font-weight: bold; text-decoration: none; display: inline-flex; align-items: center; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 10px; text-align: left; }}
-            th {{ background: #0f4c81; color: white; padding: 12px 15px; font-size: 13px; font-weight: bold; text-transform: uppercase; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; font-size: 13px; }}
-        </style>
+        <style>{_PD_CSS}</style>
     </head>
     <body>
-        <div class="container">
+        <div class="pd">
             <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
-            <h2>🚫 Cancel Bills</h2>
+            <h2 style="margin:0; font-size:22px;">🚫 Cancel Bills</h2>
 
-            <div style="display:flex; gap:8px; margin-bottom:18px;">
-                <a href="/patients-dashboard" style="background:#fff; color:#0f4c81; border:1px solid #0f4c81; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">📋 Active Patients</a>
-                <a href="/patients-dashboard?tab=cancel_bills" style="background:#b91c1c; color:white; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">🚫 Cancel Bills</a>
-            </div>
+            {_pd_tabs("cancel")}
 
             {msg_html}
 
-            <form method="get" action="/patients-dashboard" class="filter-card">
+            <form method="get" action="/patients-dashboard" class="pd-filter">
                 <input type="hidden" name="tab" value="cancel_bills">
-                <input type="text" name="search" value="{search if search else ''}" placeholder="Search by Lab/Invoice No or Patient Name...">
-                <button type="submit" class="btn-search">🔍 Search</button>
-                <a href="/patients-dashboard?tab=cancel_bills" class="btn-reset">Reset</a>
+                <div class="pd-field grow">
+                    <label for="pdCancelSearch">Search Lab/Invoice No or Patient Name</label>
+                    <input id="pdCancelSearch" type="text" name="search" value="{html.escape(search or '', quote=True)}" placeholder="Search by Lab/Invoice No, Patient Name or Phone...">
+                </div>
+                <div class="pd-actions">
+                    <button type="submit" class="pd-btn pd-btn-primary"><i class="fa-solid fa-magnifying-glass"></i> Search</button>
+                    <a href="/patients-dashboard?tab=cancel_bills" class="pd-btn">Reset</a>
+                </div>
             </form>
 
-            <table>
-                <thead>
-                    <tr>
-                        <th>Date / Time</th>
-                        <th>Lab / Invoice No</th>
-                        <th>Patient Name</th>
-                        <th>Doctor</th>
-                        <th>Collecting Center</th>
-                        <th style="text-align:right;">Total Amount (LKR)</th>
-                        <th>Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {rows_html}
-                </tbody>
-            </table>
+            <div class="pd-tablewrap">
+                <table class="pd-table">
+                    <thead>
+                        <tr>
+                            <th>Date / Time</th>
+                            <th>Lab / Invoice No</th>
+                            <th>Patient Name</th>
+                            <th>Doctor</th>
+                            <th>Collecting Center</th>
+                            <th style="text-align:right;">Total Amount (LKR)</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows_html}
+                    </tbody>
+                </table>
+            </div>
         </div>
     </body>
     </html>""")
+
+
+def _render_bill_test_management_page(conn, cursor, search, msg, can_bill=False):
+    """Bill & Test Management page (Add Tests / Remove Tests / Cancel Registration).
+    Runs inside the shared app shell, so colours come from the shell theme
+    (Classic Blue / Dark / Emerald) through --sk-head; nothing here changes
+    other pages. The patient queue is always visible on the left; the three
+    actions are tabs on the right once a patient is selected."""
+    conn.close()
+    msg_html = (f'<div class="bm-banner info">{html.escape(str(msg))}</div>' if msg else '')
+    page = r"""<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bill &amp; Test Management</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<style>
+.bm{--ac:var(--sk-head,#0d47a1);--ac-soft:color-mix(in srgb,var(--ac) 9%,#fff);--ac-mid:color-mix(in srgb,var(--ac) 22%,#fff);--tx:#1e293b;--mu:#64748b;--bd:#dbe4f0;--ok:#15803d;--warn:#b45309;--bad:#dc2626;color:var(--tx);font-family:inherit}
+.bm *{box-sizing:border-box}
+.bm-hidden{display:none!important}
+.bm-sub{margin:0 0 14px;color:var(--mu);font-size:13px}
+.bm-layout{display:grid;grid-template-columns:minmax(270px,320px) minmax(0,1fr);gap:16px;align-items:start}
+.bm-card{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:16px 18px;box-shadow:0 2px 10px rgba(15,40,90,.06)}
+.bm-card h2{margin:0 0 4px;font-size:15px;font-weight:800;display:flex;align-items:center;gap:8px}
+.bm-card h2 i{color:var(--ac)}
+.bm-queue{position:sticky;top:12px;display:flex;flex-direction:column;max-height:calc(100vh - 110px)}
+.bm-search{display:flex;gap:6px;margin:8px 0 10px}
+.bm-search input,.bm-field input,.bm-field textarea{width:100%;border:1px solid #cbd5e1;border-radius:9px;padding:10px 12px;font-size:13.5px;font-family:inherit;background:#fff;color:var(--tx);outline:none}
+.bm-search input:focus,.bm-field input:focus,.bm-field textarea:focus{border-color:var(--ac);box-shadow:0 0 0 3px var(--ac-mid)}
+.bm-field{margin-bottom:12px}.bm-field label{display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--mu)}.bm-field textarea{min-height:70px;resize:vertical}
+.bm-btn{border:0;border-radius:9px;padding:9px 14px;font-weight:700;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;font-family:inherit;white-space:nowrap;transition:filter .15s,transform .05s}
+.bm-btn:hover:not(:disabled){filter:brightness(.95)}.bm-btn:active:not(:disabled){transform:translateY(1px)}.bm-btn:disabled{opacity:.5;cursor:not-allowed}
+.bm-primary{background:var(--ac);color:#fff}.bm-soft{background:var(--ac-soft);color:var(--ac);border:1px solid var(--ac-mid)}
+.bm-green{background:#dcfce7;color:#166534}.bm-orange{background:#ffedd5;color:#9a3412}.bm-red{background:#fee2e2;color:#b91c1c}.bm-solid-red{background:var(--bad);color:#fff}
+.bm-list{overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:2px;min-height:60px}
+.bm-qi{width:100%;text-align:left;border:1px solid var(--bd);border-radius:10px;padding:10px 11px;background:#fff;cursor:pointer;color:var(--tx);font-family:inherit;transition:border-color .15s,background .15s}
+.bm-qi:hover{border-color:var(--ac);background:var(--ac-soft)}.bm-qi.sel{border:2px solid var(--ac);background:var(--ac-soft);padding:9px 10px}
+.bm-qi-top,.bm-qi-bot{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.bm-qi-name{font-size:13px;font-weight:800}.bm-qi-ref{font-size:11px;font-weight:800;color:var(--ac);white-space:nowrap}
+.bm-qi-meta{font-size:11px;color:var(--mu);margin:3px 0 6px}.bm-qi-bot{font-size:11.5px;font-weight:700}
+.bm-chip{display:inline-block;border-radius:20px;padding:3px 9px;font-size:10.5px;font-weight:800;background:#e2e8f0;color:#475569}
+.bm-chip.paid{background:#dcfce7;color:#166534}.bm-chip.partial{background:#fef3c7;color:#92400e}.bm-chip.due{background:#fee2e2;color:#991b1b}.bm-chip.overpaid{background:#ffedd5;color:#9a3412}.bm-chip.lock{background:#e2e8f0;color:#475569}
+.bm-empty{text-align:center;color:var(--mu);padding:26px 10px;font-size:13px}
+.bm-placeholder{text-align:center;padding:60px 20px;color:var(--mu)}.bm-placeholder i{font-size:38px;color:var(--ac-mid);display:block;margin-bottom:12px}.bm-placeholder b{display:block;color:var(--tx);font-size:16px;margin-bottom:4px}
+.bm-main{display:flex;flex-direction:column;gap:14px;min-width:0}
+.bm-phead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bm-avatar{width:44px;height:44px;border-radius:12px;background:var(--ac-soft);color:var(--ac);display:grid;place-items:center;font-size:18px;border:1px solid var(--ac-mid)}
+.bm-phead h2{margin:0;font-size:17px}.bm-meta{font-size:12px;color:var(--mu);margin-top:3px}
+.bm-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px;margin-top:14px}
+.bm-stat{background:var(--ac-soft);border:1px solid var(--ac-mid);border-radius:10px;padding:9px 11px}
+.bm-stat span{display:block;font-size:10.5px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.3px}.bm-stat b{display:block;font-size:14.5px;margin-top:3px;font-variant-numeric:tabular-nums}
+.bm-stat.hot{background:#fff7ed;border-color:#fdba74}.bm-stat.hot b{color:#9a3412}
+.bm-banner{border-radius:10px;padding:11px 14px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;border:1px solid}
+.bm-banner.info{background:#eff6ff;border-color:#bfdbfe;color:#1e40af}.bm-banner.warn{background:#fff7ed;border-color:#fdba74;color:#9a3412}.bm-banner.err{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+.bm-banner a{color:inherit;text-decoration:underline;font-weight:800}
+.bm-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.bm-tab{--tc:#15803d;border:2px solid color-mix(in srgb,var(--tc) 30%,#fff);background:color-mix(in srgb,var(--tc) 7%,#fff);color:var(--tc);border-radius:12px;padding:13px 14px;font-weight:800;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:9px;font-family:inherit;transition:all .15s;position:relative}
+.bm-tab i{font-size:16px}.bm-tab.remove{--tc:#c2410c}.bm-tab.cancel{--tc:#dc2626}
+.bm-tab:hover{border-color:var(--tc);transform:translateY(-1px)}
+.bm-tab.on{background:var(--tc);color:#fff;border-color:var(--tc);box-shadow:0 6px 16px color-mix(in srgb,var(--tc) 40%,transparent)}
+.bm-tab.on::after{content:"";position:absolute;left:50%;bottom:-9px;transform:translateX(-50%);border:8px solid transparent;border-top-color:var(--tc);border-bottom:0}
+.bm-tab .cnt{background:rgba(0,0,0,.14);border-radius:20px;padding:1px 9px;font-size:11.5px}
+.bm-sec{font-size:12px;font-weight:800;color:var(--mu);text-transform:uppercase;letter-spacing:.4px;margin:2px 0 8px;display:flex;align-items:center;gap:8px}
+.bm-cur{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:16px}
+.bm-cur span{background:var(--ac-soft);border:1px solid var(--ac-mid);border-radius:20px;padding:5px 11px;font-size:12px;font-weight:700;display:inline-flex;gap:7px;align-items:center}
+.bm-cur span em{font-style:normal;color:var(--mu);font-weight:600}
+.bm-row.picked{border:2px solid #16a34a;background:#f0fdf4}
+.bm-staged{margin-top:14px;border:2px solid #16a34a;background:#f0fdf4;border-radius:12px;padding:13px 15px}
+.bm-staged h4{margin:0 0 8px;font-size:14px;color:#166534;display:flex;align-items:center;gap:8px}
+.bm-staged .it{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 0;border-bottom:1px dashed #bbf7d0;font-size:13px}
+.bm-staged .it button{border:0;background:none;color:#b91c1c;cursor:pointer;font-size:14px}
+.bm-staged .tot{display:flex;justify-content:space-between;font-weight:800;padding-top:8px;font-size:13.5px}
+.bm-staged .act{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.bm-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--bd);border-radius:10px;padding:10px 12px;background:#fff}
+.bm-row.locked{background:#f8fafc}.bm-row.just{border-color:#86efac;background:#f0fdf4}
+.bm-row b{font-size:13.5px}.bm-row small{display:block;color:var(--mu);font-size:11.5px;margin-top:2px}
+.bm-price{font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:13px}
+.bm-help{margin-top:10px;font-size:12px;color:var(--mu)}
+.bm-grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.bm-toast{position:fixed;right:20px;bottom:20px;z-index:9999;max-width:380px;border-radius:12px;padding:12px 16px;font-size:13px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.2);display:flex;gap:10px;align-items:flex-start}
+.bm-toast.ok{background:#14532d;color:#fff}.bm-toast.bad{background:#7f1d1d;color:#fff}
+.bm-modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9998;display:flex;align-items:center;justify-content:center;padding:16px}
+.bm-modal{background:#fff;border-radius:16px;width:100%;max-width:460px;padding:20px 22px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+.bm-modal h3{margin:0 0 6px;font-size:17px;display:flex;align-items:center;gap:9px}.bm-modal p{margin:0 0 12px;font-size:13px;color:var(--mu)}
+.bm-impact{background:#f8fafc;border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:13px}
+.bm-impact div{display:flex;justify-content:space-between;padding:2px 0}.bm-impact .big{font-weight:800;border-top:1px dashed var(--bd);margin-top:5px;padding-top:7px}
+.bm-chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}.bm-chips button{border:1px solid var(--bd);background:#fff;border-radius:20px;padding:4px 10px;font-size:11.5px;cursor:pointer;font-family:inherit;color:var(--tx)}.bm-chips button:hover{background:var(--ac-soft);border-color:var(--ac)}
+.bm-mact{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+@media(max-width:600px){.bm-tabs{grid-template-columns:1fr}}
+@media(max-width:980px){.bm-layout{grid-template-columns:1fr}.bm-queue{position:relative;top:auto;max-height:none}.bm-list{max-height:260px}.bm-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.bm-grid2{grid-template-columns:1fr}.bm-toast{left:12px;right:12px;max-width:none}}
+</style></head><body><main class="bm">
+<p class="bm-sub">Search a registered patient, then add tests, remove tests or cancel the whole registration. Every change is recalculated in the bill and saved in the audit log.</p>
+__MSG__
+<div class="bm-layout">
+<aside class="bm-card bm-queue">
+<h2><i class="fa-solid fa-users"></i> Patients</h2>
+<div class="bm-search"><input id="bmSearch" type="search" placeholder="Name / bill no. / phone..." autocomplete="off"><button class="bm-btn bm-soft" id="bmResetBtn" title="Clear search" type="button"><i class="fa-solid fa-rotate-left"></i></button></div>
+<div class="bm-list" id="bmQueue"><div class="bm-empty">Loading patients...</div></div>
+<div class="bm-help">Latest 80 active patients shown. Cancelled registrations are excluded.</div>
+</aside>
+<div class="bm-main">
+<section class="bm-card bm-placeholder" id="bmPlaceholder"><i class="fa-solid fa-hand-pointer"></i><b>Select a patient</b>Pick a patient from the list to manage their bill and tests.</section>
+<section class="bm-card bm-hidden" id="bmSelected">
+<div class="bm-phead"><div class="bm-avatar"><i class="fa-solid fa-user"></i></div><div style="min-width:0"><h2 id="bmPatientTitle"></h2><div class="bm-meta" id="bmPatientMeta"></div></div><span id="bmStatusChip" style="margin-left:auto"></span></div>
+<div class="bm-stats" id="bmSummary"></div>
+</section>
+<section class="bm-card bm-hidden" id="bmWork">
+<div id="bmAlert"></div>
+<div class="bm-tabs" id="bmTabs">
+<button type="button" class="bm-tab" data-tab="add"><i class="fa-solid fa-plus"></i> Add Tests</button>
+<button type="button" class="bm-tab remove" data-tab="remove"><i class="fa-solid fa-minus"></i> Remove Tests <span class="cnt" id="bmCnt">0</span></button>
+<button type="button" class="bm-tab cancel" data-tab="cancel"><i class="fa-solid fa-ban"></i> Cancel Registration</button>
+</div>
+<div id="bmPaneAdd">
+<div class="bm-sec"><i class="fa-solid fa-clipboard-list"></i> Already on this bill <span class="bm-chip" id="bmCurCnt">0</span></div>
+<div class="bm-cur" id="bmCurrent"></div>
+<div class="bm-sec"><i class="fa-solid fa-circle-plus"></i> Select tests to add</div>
+<div class="bm-grid2"><div class="bm-field"><label>Find a test</label><input id="bmTestSearch" placeholder="Search test name..." autocomplete="off"></div><div class="bm-field"><label>Note (optional)</label><input id="bmAddReason" placeholder="e.g. Doctor requested additional test" maxlength="200"></div></div>
+<div class="bm-list" id="bmAvailable" style="max-height:340px"></div>
+<div class="bm-staged bm-hidden" id="bmStaged"></div>
+<div class="bm-help">Tick the tests you need, then press Save. Nothing is added to the bill until you confirm.</div>
+</div>
+<div id="bmPaneRemove" class="bm-hidden"><div class="bm-list" id="bmAssigned"></div><div class="bm-help">Tests with saved or verified results are locked. A bill must keep at least one test. You will be asked for a reason before anything is removed.</div></div>
+<div id="bmPaneCancel" class="bm-hidden">
+<div class="bm-banner warn"><i class="fa-solid fa-triangle-exclamation"></i> This cancels the complete visit. Patient history is kept, but the bill is removed from active sales reports.</div>
+<div class="bm-help" id="bmCancelInfo" style="margin:0 0 12px"></div>
+<button type="button" class="bm-btn bm-solid-red" id="bmCancelBtn"><i class="fa-solid fa-ban"></i> Cancel This Registration</button>
+</div>
+</section>
+</div></div>
+<div id="bmToast" class="bm-toast bm-hidden" role="status"></div>
+</main>
+<script>
+(function(){
+const CAN_BILL=__CANBILL__;
+const $=id=>document.getElementById(id);
+let pid=null,bill=null,tab='add',qTimer=null,tTimer=null,busy=false;
+const staged=new Map();let availCache={};
+const money=n=>'Rs. '+Number(n||0).toLocaleString('en-LK',{minimumFractionDigits:2,maximumFractionDigits:2});
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const chipCls=s=>({Paid:'paid',Partial:'partial',Legacy:'',Overpaid:'overpaid'}[s]||'due');
+let toastT=null;
+function toast(msg,bad){const t=$('bmToast');t.className='bm-toast '+(bad?'bad':'ok');t.innerHTML='<i class="fa-solid '+(bad?'fa-circle-exclamation':'fa-circle-check')+'"></i><span>'+esc(msg)+'</span>';clearTimeout(toastT);toastT=setTimeout(()=>t.classList.add('bm-hidden'),bad?6000:4000);}
+async function api(url,opts){let r,d;try{r=await fetch(url,Object.assign({credentials:'same-origin',headers:{'Content-Type':'application/json'}},opts||{}));}catch(e){throw new Error('Cannot reach the server. Check the connection and try again.');}
+ try{d=await r.json();}catch(e){throw new Error('Server returned an unexpected response.');}
+ if(!r.ok||d.ok===false)throw new Error(d.error||'Request failed.');return d;}
+
+/* ---------- confirm modal (replaces browser confirm()) ---------- */
+function ask(o){return new Promise(res=>{
+ const bg=document.createElement('div');bg.className='bm-modal-bg';
+ const chips=(o.chips||[]).map(c=>'<button type="button" data-chip="'+esc(c)+'">'+esc(c)+'</button>').join('');
+ bg.innerHTML='<div class="bm-modal" role="dialog" aria-modal="true"><h3>'+o.title+'</h3><p>'+(o.text||'')+'</p>'+(o.impact||'')+(o.reason?'<div class="bm-field" style="margin-bottom:0"><label>'+esc(o.reasonLabel||'Reason (required)')+'</label>'+(chips?'<div class="bm-chips">'+chips+'</div>':'')+'<textarea id="bmMReason" maxlength="300" placeholder="'+esc(o.placeholder||'')+'"></textarea></div>':'')+'<div class="bm-mact"><button type="button" class="bm-btn bm-soft" data-x="0">Back</button><button type="button" class="bm-btn '+(o.btn||'bm-primary')+'" data-x="1">'+o.ok+'</button></div></div>';
+ document.body.appendChild(bg);const ta=bg.querySelector('#bmMReason');if(ta)ta.focus();
+ const close=v=>{document.removeEventListener('keydown',key);bg.remove();res(v);};
+ function key(e){if(e.key==='Escape')close(null);}document.addEventListener('keydown',key);
+ bg.addEventListener('click',e=>{if(e.target===bg)return close(null);const c=e.target.closest('[data-chip]');if(c&&ta){ta.value=c.dataset.chip;ta.focus();return;}
+  const x=e.target.closest('[data-x]');if(!x)return;if(x.dataset.x==='0')return close(null);
+  if(o.reason){const v=ta.value.trim();if(!v){ta.style.borderColor='#dc2626';ta.focus();return;}close({reason:v});}else close({reason:''});});
+});}
+
+/* ---------- patient queue ---------- */
+async function loadQueue(q){
+ const box=$('bmQueue');
+ try{const d=await api('/api/management/patients?q='+encodeURIComponent(q||''));
+  if(!d.patients.length){box.innerHTML='<div class="bm-empty">No active patients found.</div>';return;}
+  box.innerHTML=d.patients.map(p=>'<button type="button" class="bm-qi'+(pid===Number(p.pid)?' sel':'')+'" data-pid="'+p.pid+'"><span class="bm-qi-top"><span class="bm-qi-name">'+esc(p.name)+'</span><span class="bm-qi-ref">'+esc(p.ref)+(p.manual_bill_no?' / '+esc(p.manual_bill_no):'')+'</span></span><div class="bm-qi-meta">'+esc(p.gender)+' · '+esc(p.age)+' · '+esc(p.phone||'No phone')+'</div><span class="bm-qi-bot"><span>Balance '+money(p.due)+'</span><span class="bm-chip '+chipCls(p.status)+'">'+esc(p.status)+'</span></span></button>').join('');
+ }catch(e){box.innerHTML='<div class="bm-empty">'+esc(e.message)+'</div>';}
+}
+
+/* ---------- selected patient ---------- */
+function paint(b){
+ bill=b;
+ $('bmPlaceholder').classList.add('bm-hidden');$('bmSelected').classList.remove('bm-hidden');$('bmWork').classList.remove('bm-hidden');
+ $('bmPatientTitle').textContent=b.name;
+ $('bmPatientMeta').textContent=b.ref+(b.manual_bill_no?' / '+b.manual_bill_no:'')+' · '+(b.gender||'—')+' · '+(b.age||'—')+' · Registered '+b.registered+' · Phone '+(b.phone||'—')+' · Doctor '+(b.doctor||'—')+' · Center '+(b.center||'—');
+ $('bmStatusChip').innerHTML='<span class="bm-chip '+chipCls(b.status)+'">'+esc(b.status)+'</span>';
+ const hot=b.due>0.005||b.due<-0.005;
+ $('bmSummary').innerHTML=[['Bill total',money(b.gross)],['Discount',money(b.discount)],['Net payable',money(b.net)],['Paid',money(b.paid)],[b.due<-0.005?'Refund due':'Balance',money(Math.abs(b.due))]].map((x,i)=>'<div class="bm-stat'+(i===4&&hot?' hot':'')+'"><span>'+x[0]+'</span><b>'+x[1]+'</b></div>').join('');
+ $('bmCnt').textContent=b.tests.length;
+ let al='';
+ if(b.due<-0.005)al='<div class="bm-banner warn"><i class="fa-solid fa-hand-holding-dollar"></i> The patient has paid '+money(-b.due)+' more than the current bill. Please refund it'+(CAN_BILL?' in <a href="/billing?pid='+b.pid+'">Cashier Billing</a>':' through the cashier')+'.</div>';
+ else if(b.due>0.005&&b.status!=='Legacy')al='<div class="bm-banner info"><i class="fa-solid fa-circle-info"></i> Balance to collect: '+money(b.due)+'.'+(CAN_BILL?' <a href="/billing?pid='+b.pid+'">Open in Cashier Billing</a>':'')+'</div>';
+ $('bmAlert').innerHTML=al;
+ $('bmCancelInfo').textContent=b.paid>0.005?'Payments of '+money(b.paid)+' are on this bill. Cancelling records a refund of that amount in the payment ledger.':'No payments have been taken on this bill.';
+ renderAssigned();
+ document.querySelectorAll('#bmQueue .bm-qi').forEach(r=>r.classList.toggle('sel',Number(r.dataset.pid)===pid));
+}
+function setTab(t){
+ tab=t;document.querySelectorAll('#bmTabs .bm-tab').forEach(x=>x.classList.toggle('on',x.dataset.tab===t));
+ $('bmPaneAdd').classList.toggle('bm-hidden',t!=='add');$('bmPaneRemove').classList.toggle('bm-hidden',t!=='remove');$('bmPaneCancel').classList.toggle('bm-hidden',t!=='cancel');
+ if(t==='add')loadAvailable();
+}
+function renderAssigned(){
+ if(!bill)return;
+ $('bmAssigned').innerHTML=bill.tests.length?bill.tests.map(t=>'<div class="bm-row'+(t.locked?' locked':'')+'"><span><b>'+esc(t.name)+'</b><small>'+esc(t.dept||'General')+(t.locked?' · <span class="bm-chip lock"><i class="fa-solid fa-lock"></i> '+esc(t.lock_reason||'Result saved')+'</span>':'')+'</small></span><span style="display:flex;align-items:center;gap:12px"><span class="bm-price">'+money(t.price)+'</span><button type="button" class="bm-btn bm-orange" data-remove="'+t.row_id+'"'+(t.locked?' disabled title="Result saved - cannot remove"':'')+'><i class="fa-solid fa-minus"></i> Remove</button></span></div>').join(''):'<div class="bm-empty">No tests on this bill.</div>';
+}
+async function selectPatient(id,keepTab){
+ if(!keepTab&&staged.size&&Number(id)!==pid){const r=await ask({title:'<i class="fa-solid fa-triangle-exclamation" style="color:#c2410c"></i> Discard selected tests?',text:'You selected '+staged.size+' test(s) but did not save. Switching patient will discard them.',ok:'Discard & switch',btn:'bm-solid-red'});if(!r)return;}
+ try{const b=await api('/api/management/patient/'+id);if(!keepTab)staged.clear();pid=Number(id);paint(b);if(!keepTab)setTab('add');else setTab(tab);}
+ catch(e){toast(e.message,true);}
+}
+function renderCurrent(){
+ if(!bill)return;$('bmCurCnt').textContent=bill.tests.length;
+ $('bmCurrent').innerHTML=bill.tests.length?bill.tests.map(t=>'<span>'+esc(t.name)+' <em>'+money(t.price)+'</em></span>').join(''):'<div class="bm-empty" style="padding:6px">No tests on this bill.</div>';
+}
+function calc(extra){
+ const gross=Math.round((bill.gross+extra)*100)/100,disc=Math.min(bill.discount,gross),net=Math.round((gross-disc)*100)/100;
+ return {gross,net,due:Math.round((net-bill.paid)*100)/100};
+}
+function renderStaged(){
+ const box=$('bmStaged');
+ if(!staged.size){box.classList.add('bm-hidden');box.innerHTML='';return;}
+ const items=[...staged.values()],sum=items.reduce((s,t)=>s+Number(t.price||0),0),c=calc(sum);
+ box.classList.remove('bm-hidden');
+ box.innerHTML='<h4><i class="fa-solid fa-basket-shopping"></i> '+items.length+' test(s) selected - not saved yet</h4>'+items.map(t=>'<div class="it"><span>'+esc(t.name)+'</span><span>'+money(t.price)+' <button type="button" data-unpick="'+t.id+'" title="Remove from selection"><i class="fa-solid fa-xmark"></i></button></span></div>').join('')+'<div class="tot"><span>Added amount</span><span>'+money(sum)+'</span></div><div class="tot"><span>New bill total</span><span>'+money(c.gross)+'</span></div><div class="tot"><span>'+(c.due<-0.005?'Refund due':'Balance after saving')+'</span><span>'+money(Math.abs(c.due))+'</span></div><div class="act"><button type="button" class="bm-btn bm-soft" id="bmClearPick">Clear</button><button type="button" class="bm-btn bm-primary" id="bmSavePick"><i class="fa-solid fa-floppy-disk"></i> Save Changes</button></div>';
+}
+async function loadAvailable(){
+ if(!pid)return;const box=$('bmAvailable');renderCurrent();renderStaged();
+ try{const d=await api('/api/management/tests?patient_id='+pid+'&q='+encodeURIComponent($('bmTestSearch').value.trim()));
+  d.tests.forEach(t=>{availCache[t.id]=t;});
+  box.innerHTML=d.tests.length?d.tests.map(t=>{const on=staged.has(Number(t.id));return '<div class="bm-row'+(on?' picked':'')+'"><span><b>'+esc(t.name)+'</b><small>'+esc(t.dept||'General')+'</small></span><span style="display:flex;align-items:center;gap:12px"><span class="bm-price">'+money(t.price)+'</span><button type="button" class="bm-btn '+(on?'bm-primary':'bm-green')+'" data-pick="'+t.id+'">'+(on?'<i class="fa-solid fa-check"></i> Selected':'<i class="fa-solid fa-plus"></i> Select')+'</button></span></div>';}).join(''):'<div class="bm-empty">No unassigned tests match this search.</div>';
+ }catch(e){box.innerHTML='<div class="bm-empty">'+esc(e.message)+'</div>';}
+}
+function togglePick(id){
+ id=Number(id);if(staged.has(id))staged.delete(id);else if(availCache[id])staged.set(id,availCache[id]);
+ loadAvailable();
+}
+async function saveStaged(){
+ if(busy||!pid||!staged.size)return;
+ const items=[...staged.values()],sum=items.reduce((s,t)=>s+Number(t.price||0),0),c=calc(sum);
+ const imp='<div class="bm-impact">'+items.map(t=>'<div><span>'+esc(t.name)+'</span><b>'+money(t.price)+'</b></div>').join('')+'<div class="big"><span>New bill total</span><b>'+money(c.gross)+'</b></div><div><span>'+(c.due<-0.005?'Refund due':'Balance after saving')+'</span><b>'+money(Math.abs(c.due))+'</b></div></div>';
+ const r=await ask({title:'<i class="fa-solid fa-circle-question" style="color:var(--ac)"></i> Confirm and save?',text:'Add these '+items.length+' test(s) to <b>'+esc(bill.name)+'</b>\'s bill ('+esc(bill.ref)+')? The bill total will change.',impact:imp,ok:'Yes, Save',btn:'bm-primary'});
+ if(!r)return;busy=true;const sb=$('bmSavePick');if(sb)sb.disabled=true;
+ try{const d=await api('/api/management/add-tests',{method:'POST',body:JSON.stringify({patient_id:pid,test_ids:items.map(t=>Number(t.id)),reason:$('bmAddReason').value.trim()})});
+  staged.clear();$('bmAddReason').value='';paint(d);toast('Saved. '+items.length+' test(s) added. New bill total '+money(d.gross)+'.');
+  await loadAvailable();loadQueue($('bmSearch').value.trim());
+ }catch(e){toast(e.message,true);if(sb)sb.disabled=false;}finally{busy=false;}
+}
+/* ---------- actions ---------- */
+async function removeTest(btn){
+ if(busy||!bill)return;const t=bill.tests.find(x=>String(x.row_id)===btn.dataset.remove);if(!t)return;
+ if(bill.tests.length<=1){toast('A bill must keep at least one test. Use Cancel Registration to cancel the whole visit.',true);return;}
+ const newGross=Math.round((bill.gross-t.price)*100)/100,newNet=Math.max(0,newGross-Math.min(bill.discount,newGross)),newDue=Math.round((newNet-bill.paid)*100)/100;
+ const imp='<div class="bm-impact"><div><span>Test</span><b>'+esc(t.name)+'</b></div><div><span>Price removed</span><b>- '+money(t.price)+'</b></div><div><span>New bill total</span><b>'+money(newGross)+'</b></div><div class="big"><span>'+(newDue<-0.005?'Refund due to patient':'Balance after removal')+'</span><b>'+money(Math.abs(newDue))+'</b></div></div>';
+ const r=await ask({title:'<i class="fa-solid fa-circle-minus" style="color:#c2410c"></i> Remove this test?',text:'This takes the test off the patient\'s bill. The details are saved in the audit log.',impact:imp,reason:true,reasonLabel:'Reason for removal (required)',placeholder:'Why is this test being removed?',chips:['Patient declined','Entered by mistake','Duplicate test','Doctor request'],ok:'Remove Test',btn:'bm-solid-red'});
+ if(!r)return;busy=true;btn.disabled=true;
+ try{const d=await api('/api/management/remove-test',{method:'POST',body:JSON.stringify({patient_id:pid,row_id:Number(btn.dataset.remove),reason:r.reason})});
+  paint(d);toast('Removed '+t.name+'. New bill total '+money(d.gross)+'.');loadQueue($('bmSearch').value.trim());
+ }catch(e){toast(e.message,true);btn.disabled=false;}finally{busy=false;}
+}
+async function cancelReg(){
+ if(busy||!bill)return;
+ const imp='<div class="bm-impact"><div><span>Patient</span><b>'+esc(bill.name)+'</b></div><div><span>Bill</span><b>'+esc(bill.ref)+'</b></div><div class="big"><span>Refund recorded</span><b>'+money(Math.max(bill.paid,0))+'</b></div></div>';
+ const r=await ask({title:'<i class="fa-solid fa-triangle-exclamation" style="color:#dc2626"></i> Cancel this registration?',text:'This cannot be undone from this screen.',impact:imp,reason:true,reasonLabel:'Cancellation reason (required)',placeholder:'Why is this registration being cancelled?',chips:['Patient left','Registered by mistake','Duplicate registration'],ok:'Yes, Cancel Registration',btn:'bm-solid-red'});
+ if(!r)return;busy=true;$('bmCancelBtn').disabled=true;
+ try{await api('/api/management/cancel/'+pid,{method:'POST',body:JSON.stringify({reason:r.reason})});
+  toast('Registration cancelled. History and audit record are kept.');pid=null;bill=null;
+  $('bmSelected').classList.add('bm-hidden');$('bmWork').classList.add('bm-hidden');$('bmPlaceholder').classList.remove('bm-hidden');
+  await loadQueue($('bmSearch').value.trim());
+ }catch(e){toast(e.message,true);}finally{busy=false;$('bmCancelBtn').disabled=false;}
+}
+
+/* ---------- events ---------- */
+$('bmQueue').addEventListener('click',e=>{const b=e.target.closest('[data-pid]');if(b)selectPatient(b.dataset.pid);});
+$('bmTabs').addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)setTab(b.dataset.tab);});
+$('bmAvailable').addEventListener('click',e=>{const b=e.target.closest('[data-pick]');if(b)togglePick(b.dataset.pick);});
+$('bmStaged').addEventListener('click',e=>{const u=e.target.closest('[data-unpick]');if(u){staged.delete(Number(u.dataset.unpick));loadAvailable();return;}if(e.target.closest('#bmClearPick')){staged.clear();loadAvailable();return;}if(e.target.closest('#bmSavePick'))saveStaged();});
+$('bmAssigned').addEventListener('click',e=>{const b=e.target.closest('[data-remove]');if(b&&!b.disabled)removeTest(b);});
+$('bmCancelBtn').addEventListener('click',cancelReg);
+$('bmSearch').addEventListener('input',()=>{clearTimeout(qTimer);qTimer=setTimeout(()=>loadQueue($('bmSearch').value.trim()),300);});
+$('bmSearch').addEventListener('keydown',e=>{if(e.key==='Enter'){clearTimeout(qTimer);loadQueue($('bmSearch').value.trim());}});
+$('bmResetBtn').addEventListener('click',()=>{$('bmSearch').value='';loadQueue('');$('bmSearch').focus();});
+$('bmTestSearch').addEventListener('input',()=>{clearTimeout(tTimer);tTimer=setTimeout(loadAvailable,250);});
+loadQueue('');
+})();
+</script></body></html>"""
+    page = page.replace('__MSG__', msg_html).replace('__CANBILL__', 'true' if can_bill else 'false')
+    return HTMLResponse(content=page)
 
 
 @app.get("/patients-dashboard", response_class=HTMLResponse)
@@ -4776,6 +6658,9 @@ def patients_dashboard(
     if tab == "cancel_bills":
         return _render_cancel_bills_tab(conn, cursor, search, msg)
 
+    if tab == "bill_test_management":
+        return _render_bill_test_management_page(conn, cursor, search, msg, can_bill=user_can(request, "cashier_billing"))
+
     # Shared WHERE clause, built once and reused for both the COUNT
     # query (for pagination) and the actual page fetch, so the two
     # never drift out of sync with each other.
@@ -4784,9 +6669,14 @@ def patients_dashboard(
     where_params = []
 
     if search and search.strip():
-        search_term = f"%{search.strip()}%"
-        where_sql += " AND (CAST(id AS TEXT) LIKE ? OR name LIKE ?)"
-        where_params.extend([search_term, search_term])
+        search_term = f"%{_norm_scan(search)}%"
+        if _ref_id(search) is not None:
+            where_sql += " AND id = ?"
+            where_params.append(_ref_id(search))
+        else:
+            _pc, _pp = _phone_sql_clause("phone", search)
+            where_sql += " AND (CAST(id AS TEXT) LIKE ? OR name LIKE ?" + _pc + ")"
+            where_params.extend([search_term, search_term] + ([_pp] if _pp else []))
 
     if start_date and start_date.strip():
         where_sql += " AND DATE(created_at) >= ?"
@@ -4871,6 +6761,9 @@ def patients_dashboard(
         for row in cursor.fetchall():
             verified_patient_ids.add(row["patient_id"])
 
+    def _e(value):
+        return html.escape(str(value if value is not None else ""), quote=True)
+
     table_rows_html = ""
     for pat in patients:
         p_id = pat["id"]
@@ -4881,29 +6774,36 @@ def patients_dashboard(
         patient_name = f"{title_val} {name_val}".strip()
 
         created_at_raw = pat["created_at"] if "created_at" in pat.keys() and pat["created_at"] else ""
-        date_str = str(created_at_raw).split()[0] if created_at_raw else "N/A"
+        date_txt, time_txt = _pd_fmt_dt(created_at_raw)
+        date_cell = f"{date_txt}<small>{time_txt}</small>" if time_txt else date_txt
 
         test_codes_list = tests_by_patient.get(p_id, [])
-        tests_display = ", ".join(test_codes_list) if test_codes_list else '<span style="color: #94a3b8; font-style: italic;">No tests</span>'
+        tests_display = (
+            "".join('<span class="pd-chip">' + _e(t) + '</span>' for t in test_codes_list)
+            if test_codes_list else '<span class="pd-muted" style="font-style:italic;">No tests</span>'
+        )
 
         has_any_result = p_id in verified_patient_ids
-        status_badge = '<span style="background: #27ae60; color: white; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold;">✓ Verified</span>' if has_any_result else '<span style="background: #e74c3c; color: white; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold;">⏳ Pending</span>'
+        if has_any_result:
+            status_badge = '<span class="pd-badge pd-ok"><i class="fa-solid fa-check"></i> Verified</span>'
+        else:
+            status_badge = '<span class="pd-badge pd-wait"><i class="fa-solid fa-hourglass-half"></i> Pending</span>'
 
         table_rows_html += f"""
-        <tr style="border-bottom: 1px solid #eee; background: #fff;" onmouseover="this.style.background='#f9f9f9'" onmouseout="this.style.background='#fff'">
-            <td style="padding: 12px 15px; font-weight: bold; color: #0f4c81;">{ref_no}</td>
-            <td style="padding: 12px 15px; color: #333; font-weight: 500;">{patient_name}</td>
-            <td style="padding: 12px 15px; color: #475569; font-weight: 500;">{tests_display}</td>
-            <td style="padding: 12px 15px; color: #64748b; font-size: 13px;">{date_str}</td>
-            <td style="padding: 12px 15px;">
-                <a href="/patient-results/{p_id}" style="text-decoration: none;">{status_badge}</a>
+        <tr>
+            <td class="pd-ref">{_e(ref_no)}</td>
+            <td class="pd-name">{_e(patient_name)}</td>
+            <td class="pd-tests">{tests_display}</td>
+            <td class="pd-date">{date_cell}</td>
+            <td>
+                <a href="/patient-results/{p_id}" title="Open results / print">{status_badge}</a>
             </td>
         </tr>"""
 
     if not table_rows_html:
         table_rows_html = """
-        <tr>
-            <td colspan="5" style="text-align: center; padding: 30px; color: #666; font-size: 14px;">
+        <tr class="pd-empty">
+            <td colspan="5">
                 🔍 කිසිදු රෝගියෙකු හමු නොවී ඇත (No matching patients found).
             </td>
         </tr>
@@ -4929,86 +6829,77 @@ def patients_dashboard(
     range_end = min(offset + page_size, total_patients)
 
     pagination_html = f"""
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:16px; flex-wrap:wrap; gap:10px;">
-        <span style="font-size:12.5px; color:#64748b;">
+    <div class="pd-pager">
+        <span class="pd-muted">
             Showing {range_start}-{range_end} of {total_patients} patients &nbsp;|&nbsp; Page {page} of {total_pages}
         </span>
-        <div style="display:flex; gap:8px;">
-            <a href="{_page_url(page - 1)}" style="{prev_disabled} background:#e2e8f0; color:#334155; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">&larr; Previous</a>
-            <a href="{_page_url(page + 1)}" style="{next_disabled} background:#0f4c81; color:white; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">Next &rarr;</a>
+        <div class="pd-actions">
+            <a class="pd-btn pd-btn-sm" style="{prev_disabled}" href="{_page_url(page - 1)}">&larr; Previous</a>
+            <a class="pd-btn pd-btn-sm pd-btn-primary" style="{next_disabled}" href="{_page_url(page + 1)}">Next &rarr;</a>
         </div>
     </div>
     """
+
+    cancelled_notice = ""
+    if cancelled_bill:
+        cancelled_notice = f"""
+        <div class="pd-notice bad">
+            <i class="fa-solid fa-circle-check"></i> Bill {html.escape(cancelled_bill)} has been cancelled and moved to Cancelled Records.
+        </div>
+        """
 
     return f"""
     <!DOCTYPE html>
     <html>
     <head>
         <title>Patients Result Management Dashboard</title>
-        <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 30px; margin: 0; }}
-            .container {{ max-width: 1150px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }}
-            h2 {{ color: #0f4c81; margin-top: 0; font-size: 22px; margin-bottom: 20px; }}
-            .filter-card {{ background: #f8fafc; padding: 20px; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 20px; display: flex; gap: 15px; flex-wrap: wrap; align-items: flex-end; }}
-            .filter-group {{ display: flex; flex-direction: column; flex: 1; min-width: 220px; }}
-            .filter-group label {{ font-size: 13px; font-weight: bold; color: #334155; margin-bottom: 6px; }}
-            .filter-group input {{ padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; outline: none; background: white; }}
-            .btn-search {{ background: #0f4c81; color: white; border: none; padding: 10px 22px; font-size: 14px; border-radius: 6px; cursor: pointer; font-weight: bold; height: 38px; }}
-            .btn-reset {{ background: #e2e8f0; color: #334155; border: none; padding: 10px 15px; font-size: 14px; border-radius: 6px; cursor: pointer; font-weight: bold; height: 38px; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 10px; text-align: left; }}
-            th {{ background: #0f4c81; color: white; padding: 12px 15px; font-size: 13px; font-weight: bold; text-transform: uppercase; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; font-size: 13px; }}
-        </style>
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+        <style>{_PD_CSS}</style>
     </head>
     <body>
-        <div class="container">
+        <div class="pd">
             <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
-            <h2>Patients Result Management Dashboard</h2>
+            <h2 style="margin:0; font-size:20px;">Patients Result Management Dashboard</h2>
 
-            <div style="display:flex; gap:8px; margin-bottom:18px;">
-                <a href="/patients-dashboard" style="background:#0f4c81; color:white; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">📋 Active Patients</a>
-                <a href="/patients-dashboard?tab=cancel_bills" style="background:#fff; color:#b91c1c; border:1px solid #b91c1c; padding:8px 16px; border-radius:6px; text-decoration:none; font-weight:bold; font-size:13px;">🚫 Cancel Bills</a>
-            </div>
+            {_pd_tabs("active")}
 
-            {f'''
-            <div style="background:#fdecea; border:1px solid #f5c6cb; color:#c0392b; padding:12px 18px; border-radius:8px; margin-bottom:16px; font-weight:bold; display:flex; align-items:center; gap:10px;">
-                <i class="fa-solid fa-circle-check"></i> Bill {html.escape(cancelled_bill)} has been cancelled and moved to Cancelled Records.
-            </div>
-            ''' if cancelled_bill else ''}
-            
-            <form method="get" action="/patients-dashboard" class="filter-card">
-                <div class="filter-group" style="flex: 2;">
-                    <label>Search Patient (Name, Ref No)</label>
-                    <input type="text" name="search" value="{search if search else ''}" placeholder="Type name or ref no...">
+            {cancelled_notice}
+
+            <form method="get" action="/patients-dashboard" class="pd-filter">
+                <div class="pd-field grow">
+                    <label for="pdSearch">Search Patient (Name, Ref No, Phone)</label>
+                    <input id="pdSearch" type="text" name="search" value="{html.escape(search or '', quote=True)}" placeholder="Type name, ref no or phone no...">
                 </div>
-                <div class="filter-group">
-                    <label>Start Date</label>
-                    <input type="date" name="start_date" value="{start_date if start_date else ''}">
+                <div class="pd-field">
+                    <label for="pdStart">Start Date</label>
+                    <input id="pdStart" type="date" name="start_date" value="{html.escape(start_date or '', quote=True)}">
                 </div>
-                <div class="filter-group">
-                    <label>End Date</label>
-                    <input type="date" name="end_date" value="{end_date if end_date else ''}">
+                <div class="pd-field">
+                    <label for="pdEnd">End Date</label>
+                    <input id="pdEnd" type="date" name="end_date" value="{html.escape(end_date or '', quote=True)}">
                 </div>
-                <div style="display: flex; gap: 8px;">
-                    <button type="submit" class="btn-search">🔍 Search</button>
-                    <a href="/patients-dashboard" class="btn-reset">Reset</a>
+                <div class="pd-actions">
+                    <button type="submit" class="pd-btn pd-btn-primary"><i class="fa-solid fa-magnifying-glass"></i> Search</button>
+                    <a href="/patients-dashboard" class="pd-btn">Reset</a>
                 </div>
             </form>
-            
-            <table>
-                <thead>
-                    <tr>
-                        <th>Ref No</th>
-                        <th>Patient Name</th>
-                        <th>Assigned Tests</th>
-                        <th>Date</th>
-                        <th>Status / Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {table_rows_html}
-                </tbody>
-            </table>
+
+            <div class="pd-tablewrap">
+                <table class="pd-table">
+                    <thead>
+                        <tr>
+                            <th>Ref No</th>
+                            <th>Patient Name</th>
+                            <th>Assigned Tests</th>
+                            <th>Date</th>
+                            <th>Status / Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {table_rows_html}
+                    </tbody>
+                </table>
+            </div>
 
             {pagination_html}
         </div>
@@ -5035,12 +6926,27 @@ def lookup_patient_by_phone(request: Request, phone: str = ""):
 
     conn = get_db_connection()
     cursor = conn.cursor()
+    cols = ("title, name, age_years, age_months, age_days, gender, doctor, collecting_center")
     cursor.execute(
-        "SELECT title, name, age_years, age_months, age_days, gender, doctor, collecting_center "
-        "FROM patients WHERE phone = ? ORDER BY id DESC LIMIT 1",
+        f"SELECT {cols} FROM patients WHERE phone = ? AND COALESCE(is_cancelled, 0) = 0 ORDER BY id DESC LIMIT 1",
         (phone,)
     )
     row = cursor.fetchone()
+    visits = 0
+    key = _phone_key(phone)
+    if not row and len(key) >= 9:
+        # Same number written differently (spaces, +94, leading 0 ...).
+        cursor.execute(
+            f"SELECT {cols} FROM patients WHERE " + _PHONE_SQL.format(c="phone") +
+            " LIKE ? AND COALESCE(is_cancelled, 0) = 0 ORDER BY id DESC LIMIT 1", ("%" + key,))
+        row = cursor.fetchone()
+    if row:
+        if len(key) >= 9:
+            cursor.execute("SELECT COUNT(*) FROM patients WHERE " + _PHONE_SQL.format(c="phone") +
+                           " LIKE ? AND COALESCE(is_cancelled, 0) = 0", ("%" + key,))
+        else:
+            cursor.execute("SELECT COUNT(*) FROM patients WHERE phone = ? AND COALESCE(is_cancelled, 0) = 0", (phone,))
+        visits = int(cursor.fetchone()[0] or 0)
     conn.close()
 
     if not row:
@@ -5056,6 +6962,7 @@ def lookup_patient_by_phone(request: Request, phone: str = ""):
         "gender": row[5] or "",
         "doctor": row[6] or "",
         "collecting_center": row[7] or "",
+        "visits": visits,
     }
 
 
@@ -5235,8 +7142,13 @@ def add_patient_page(request: Request, saved_id: int = None):
     cursor = conn.cursor()
     
     # 1. Fetch Tests (name වෙනුවට test_name දාලා ඇත)
-    cursor.execute("SELECT id, test_name, COALESCE(price, 0) FROM tests")
-    tests = cursor.fetchall()
+    try:
+        cursor.execute("SELECT id, test_name, COALESCE(price, 0), COALESCE(test_code, '') FROM tests")
+        tests = cursor.fetchall()
+    except Exception:
+        # Older database without a test_code column: show names only.
+        cursor.execute("SELECT id, test_name, COALESCE(price, 0), '' FROM tests")
+        tests = cursor.fetchall()
 
     # 2. Fetch Doctors from Database
     cursor.execute("SELECT code, name FROM doctors ORDER BY name")
@@ -5286,32 +7198,40 @@ def add_patient_page(request: Request, saved_id: int = None):
         center_options = '<option value="Main Branch">Main Branch</option>'
 
     test_checkboxes = "".join([f"""
-        <label class="test-item" data-name="{t[1].lower()}" data-label="{html.escape(t[1])}" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-weight: normal; cursor: pointer; font-size: 14px;">
-            <input type="checkbox" name="test_ids" value="{t[0]}" style="width: 16px; height: 16px; accent-color: #0f4c81;"> <span>{t[1]}</span>
+        <label class="test-item" data-name="{html.escape((str(t[1]) + ' ' + str(t[3] or '')).lower(), quote=True)}" data-label="{html.escape(t[1])}" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-weight: normal; cursor: pointer; font-size: 14px;">
+            <input type="checkbox" name="test_ids" value="{t[0]}" style="width: 16px; height: 16px; accent-color: #0f4c81;"> <span>{html.escape(str(t[1]))}</span>
+            <span class="tcode">{html.escape(str(t[3] or '').strip())}</span>
         </label>
     """ for t in tests])
 
-    # Packages are shown at the top of the same test box. Ticking one
-    # lists the package and all of its tests in the "Selected Tests" panel.
+    # Packages live in their own small box on the right side of the form.
+    # Ticking one adds the package and every test inside it to the patient
+    # (the server expands it exactly as before - price handling unchanged).
     import json as _json
-    package_section = ""
     pkg_rows = ""
     for p in packages:
         if not p["tests"]:
             continue
         payload = html.escape(_json.dumps([{"id": t[0], "name": t[1]} for t in p["tests"]]), quote=True)
-        search_blob = html.escape((p["name"] + " " + " ".join(str(t[1]) for t in p["tests"])).lower(), quote=True)
+        test_names = ", ".join(str(t[1]) for t in p["tests"])
+        search_blob = html.escape((p["name"] + " " + test_names).lower(), quote=True)
+        price_txt = (" &middot; Rs. " + format(float(p["price"]), ",.2f")) if p.get("price") is not None else ""
         pkg_rows += f"""
-        <label class="test-item pkg-item" data-name="{search_blob}" data-label="{html.escape(p['name'], quote=True)}" data-pkg-tests="{payload}" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-weight: normal; cursor: pointer; font-size: 14px;">
-            <input type="checkbox" name="package_ids" value="{p['id']}" style="width: 16px; height: 16px; accent-color: #b45309;">
-            <span>&#128230; <b>{html.escape(p['name'])}</b> <small style="color:#92400e;">({len(p['tests'])} tests{(' &middot; Rs. ' + format(float(p['price']), ',.2f')) if p.get('price') is not None else ''})</small></span>
+        <label class="pk-card" data-name="{search_blob}" data-label="{html.escape(p['name'], quote=True)}" data-pkg-tests="{payload}" title="{html.escape(test_names, quote=True)}">
+            <input type="checkbox" name="package_ids" value="{p['id']}" form="regForm">
+            <span class="pk-main"><b>{html.escape(p['name'])}</b><small>{len(p['tests'])} test{'s' if len(p['tests']) != 1 else ''}{price_txt}</small></span>
+            <span class="pk-tick">&#10003;</span>
         </label>"""
-    if pkg_rows:
-        package_section = (
-            '<div class="grp-head">&#128230; Packages</div>' + pkg_rows +
-            '<div class="grp-head">&#129514; Individual Tests</div>'
-        )
-    test_checkboxes = package_section + test_checkboxes
+    if not pkg_rows:
+        pkg_rows = '<em class="rs-empty">No packages yet. Create them in Test Packages.</em>'
+    pkg_search = ('<input type="text" id="pkgSearch" class="pk-search" placeholder="Search packages..." autocomplete="off">'
+                  if pkg_rows.count("pk-card") > 5 else "")
+    package_box_html = (
+        '<aside class="reg-side reg-right"><div class="rs-h"><span>&#128230; Test Packages</span>'
+        '<button type="button" class="pk-clear" id="pkgClear">Clear</button></div>'
+        '<div class="pk-hint">Tick a package to add all its tests to this patient.</div>'
+        + pkg_search + '<div id="pkgList">' + pkg_rows + '</div></aside>'
+    )
 
     return f"""
     <!DOCTYPE html>
@@ -5407,7 +7327,7 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
 /* ---- standard look: soft medical pattern + side panels (wide screens) ---- */
 .reg-wrap {{
     position: relative; display: grid; align-items: start; gap: 20px;
-    grid-template-columns: minmax(0,1fr) minmax(0,640px) minmax(0,1fr);
+    grid-template-columns: minmax(0,880px) minmax(0,290px); justify-content: center;
     padding: 16px 12px; border-radius: 18px;
     background: linear-gradient(135deg, var(--primary-soft,#eaf2fb), transparent 65%);
 }}
@@ -5419,7 +7339,7 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
     background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96' viewBox='0 0 96 96'><g fill='none' stroke='%237dd3fc' stroke-opacity='.09' stroke-width='2' stroke-linecap='round'><path d='M48 32v20M38 42h20'/><circle cx='13' cy='15' r='5'/><path d='M74 70l7 7M81 70l-7 7'/><path d='M10 76q6-8 12 0t12 0'/><circle cx='80' cy='18' r='2'/></g></svg>");
 }}
 .reg-wrap > * {{ position: relative; z-index: 1; }}
-.reg-wrap .form-card {{ width: 100%; margin: 0; }}
+.reg-wrap .form-card {{ width: 100%; margin: 0; box-sizing: border-box; }}
 .reg-side {{
     background: var(--card,#fff); border: 1px solid var(--border,#dbe4ef); border-radius: 14px;
     padding: 14px 16px; box-shadow: var(--shadow,0 6px 20px rgba(15,76,129,.1)); color: var(--text,#1e293b);
@@ -5442,9 +7362,33 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
 .rs-row a {{ color: var(--primary,#0f4c81); font-weight: 700; font-size: 12px; text-decoration: none; white-space: nowrap; }}
 .rs-row a:hover {{ text-decoration: underline; }}
 .rs-empty {{ color: var(--muted,#64748b); font-style: normal; }}
-@media (max-width: 1400px) {{
-    .reg-wrap {{ grid-template-columns: minmax(0,640px); justify-content: center; }}
-    .reg-side {{ display: none; }}
+.reg-right {{ position: sticky; top: 12px; max-width: 290px; }}
+.pk-hint {{ font-size: 11.5px; color: var(--muted,#64748b); margin: -2px 0 8px; }}
+.pk-search {{ width: 100%; box-sizing: border-box; height: 34px; padding: 6px 10px; margin-bottom: 8px; border: 1px solid var(--border,#cbd5e1); border-radius: 9px; font-family: inherit; font-size: 13px; background: var(--card,#fff); color: var(--text,#1e293b); outline: none; }}
+.pk-clear {{ border: 0; background: transparent; color: #dc2626; font-weight: 700; font-size: 12px; cursor: pointer; text-decoration: underline; padding: 0; text-transform: none; letter-spacing: 0; }}
+#pkgList {{ max-height: 430px; overflow-y: auto; display: grid; gap: 7px; }}
+.pk-card {{ display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 11px; cursor: pointer; background: #fffbeb; border: 1px solid #fde68a; color: #78350f; transition: transform .12s, box-shadow .12s, background .12s; }}
+.pk-card:hover {{ transform: translateY(-1px); box-shadow: 0 4px 10px rgba(180,83,9,.15); }}
+.pk-card input {{ display: none; }}
+.pk-main {{ flex: 1; min-width: 0; }}
+.pk-main b {{ display: block; font-size: 13.5px; }}
+.pk-main small {{ color: #92400e; font-size: 11.5px; }}
+.pk-tick {{ width: 22px; height: 22px; border-radius: 50%; border: 2px solid #fcd34d; display: flex; align-items: center; justify-content: center; font-size: 13px; color: transparent; flex: none; background: #fff; }}
+.pk-card.on {{ background: #fef3c7; border-color: #f59e0b; box-shadow: 0 0 0 2px rgba(245,158,11,.3); }}
+.pk-card.on .pk-tick {{ background: #f59e0b; border-color: #f59e0b; color: #fff; }}
+[data-theme="dark"] .pk-card {{ background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.35); color: #fde68a; }}
+[data-theme="dark"] .pk-main small {{ color: #fcd34d; }}
+[data-theme="dark"] .pk-card.on {{ background: rgba(245,158,11,.26); }}
+.test-item.in-pkg {{ background: #fffbeb; }}
+.test-item .tcode {{ margin-left: auto; font-size: 11.5px; font-weight: 800; color: var(--primary,#0f4c81); background: var(--primary-soft,#eaf2fb); border-radius: 6px; padding: 1px 8px; letter-spacing: .3px; }}
+.test-item .tcode:empty {{ visibility: hidden; padding: 0; width: 0; }}
+.test-item .pk-badge {{ margin-left: 8px; font-size: 11px; font-weight: 700; color: #b45309; white-space: nowrap; }}
+@media (max-width: 1450px) {{
+    .reg-wrap {{ grid-template-columns: minmax(0,880px); justify-content: center; }}
+    .reg-spacer {{ display: none; }}
+    .reg-right {{ order: -1; position: static; max-width: 880px; justify-self: center; }}
+    #pkgList {{ display: flex; flex-wrap: wrap; max-height: 150px; }}
+    .pk-card {{ flex: 1 1 200px; }}
 }}
 @media (max-width: 600px) {{
     .reg-wrap {{ padding: 0; background: none; display: block; }}
@@ -5468,11 +7412,34 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
         box-shadow: 0 8px 22px rgba(0,0,0,.28);
     }}
 }}
+.form-group {{ margin-bottom: 9px; }}
+.reg-spacer {{ display: none; }}
+.reg-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 0 14px; }}
+.reg-grid .span2 {{ grid-column: span 2; }}
+.reg-grid .name-pair {{ display: grid; grid-template-columns: 92px minmax(0,1fr); gap: 8px; }}
+.reg-grid .phone-status-row {{ grid-column: 1 / -1; margin: -4px 0 6px; min-height: 0; }}
+#phoneLookupStatus {{ font-size: 12px; font-weight: 600; color: #0f4c81; }}
+#phoneLookupStatus:empty {{ display: none; }}
+.reg-grid .phone-status-row:has(#phoneLookupStatus:empty) {{ display: none; }}
+.form-group input, .form-group select {{ height: 36px !important; }}
+.test-box {{ display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); column-gap: 8px; align-content: start; max-height: 170px !important; }}
+.test-box .grp-head, .test-box .rs-empty, .test-box .pkg-item {{ grid-column: 1 / -1; }}
+.test-item {{ padding: 3px 8px !important; margin-bottom: 1px !important; }}
+.test-item.hide-it {{ display: none !important; }}
+.form-group .test-item input[type=checkbox] {{ height: 16px !important; width: 16px !important; padding: 0 !important; flex: none; }}
+.sel-box {{ max-height: 110px; }}
+.btn-save {{ padding: 10px; font-size: 15px; }}
+.form-card {{ padding-bottom: 14px; }}
+@media (max-width: 760px) {{
+    .reg-grid {{ grid-template-columns: 1fr; }}
+    .reg-grid .span2 {{ grid-column: auto; }}
+    .test-box {{ grid-template-columns: 1fr; }}
+}}
         </style>
     </head>
     <body>
         <div class="reg-wrap">
-        <aside class="reg-side reg-left"><div class="rs-brand">MEDISTAR<small>MEDICAL LABORATORY</small></div><div class="rs-stat"><b id="rsCount">0</b><span>Registered today</span></div><div class="rs-stat"><b>#{next_id}</b><span>Next Ref No</span></div><div class="rs-tip"><b>Quick tips</b><ul><li>Type the phone number first - returning patients auto-fill.</li><li>Tick a package to add all its tests.</li><li>After saving, use Go to Billing to take the payment.</li></ul></div></aside>
+        <div class="reg-spacer"></div>
         <div class="form-card">
             <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
             <h2>
@@ -5480,65 +7447,56 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                 <span class="ref-badge">Ref No: #{next_id}</span>
             </h2>
             {success_banner}
-            <form action="/add-patient" method="post" onsubmit="return confirmNoTests()">
-                <div class="form-group" style="margin-bottom: 10px;">
-                    <label>Manual Bill No.:</label>
-                    <input type="text" name="manual_bill_no" inputmode="numeric" maxlength="4" pattern="[0-9]{{1,4}}"
-                           placeholder="e.g. 042" style="max-width: 150px;">
-                </div>
-                <div class="form-group row-group">
-                    <div class="col-title">
-                        <label>Title:</label>
-                        <select name="title" id="titleSelect" onchange="autoSelectGender()">
-                            <option value="Mr.">Mr.</option>
-                            <option value="Mrs.">Mrs.</option>
-                            <option value="Ms.">Ms.</option>
-                            <option value="Miss">Miss</option>
-                            <option value="Rev.">Rev.</option>
-                            <option value="Dr.">Dr.</option>
-                            <option value="Master">Master</option>
-                            <option value="Baby">Baby</option>
-                        </select>
+            <form id="regForm" action="/add-patient" method="post" onsubmit="return confirmNoTests()">
+                <div class="reg-grid">
+                    <div class="form-group">
+                        <label>Phone Number:</label>
+                        <input type="text" name="phone" id="phoneInput" placeholder="0771234567" inputmode="tel" autocomplete="off" autofocus oninput="onPhoneInput()" onblur="onPhoneInput()">
                     </div>
-                    <div class="col-name">
-                        <label>Patient Name:</label>
-                        <input type="text" name="name" id="nameInput" required placeholder="Ex: A.B. Perera">
+                    <div class="form-group span2">
+                        <label>Title &amp; Patient Name:</label>
+                        <div class="name-pair">
+                            <select name="title" id="titleSelect" onchange="autoSelectGender()">
+                                <option value="Mr.">Mr.</option>
+                                <option value="Mrs.">Mrs.</option>
+                                <option value="Ms.">Ms.</option>
+                                <option value="Miss">Miss</option>
+                                <option value="Rev.">Rev.</option>
+                                <option value="Dr.">Dr.</option>
+                                <option value="Master">Master</option>
+                                <option value="Baby">Baby</option>
+                            </select>
+                            <input type="text" name="name" id="nameInput" required placeholder="Ex: A.B. Perera">
+                        </div>
                     </div>
-                </div>
-
-                <div class="form-group">
-                    <label>Age (Y / M / D):</label>
-                    <div class="age-row">
-                        <input type="number" name="age_years" id="ageYearsInput" min="0" value="0" placeholder="Years">
-                        <input type="number" name="age_months" id="ageMonthsInput" min="0" max="11" value="0" placeholder="Months">
-                        <input type="number" name="age_days" id="ageDaysInput" min="0" max="30" value="0" placeholder="Days">
+                    <div class="phone-status-row"><span id="phoneLookupStatus"></span></div>
+                    <div class="form-group">
+                        <label>Age (Y / M / D):</label>
+                        <div class="age-row">
+                            <input type="number" name="age_years" id="ageYearsInput" min="0" value="0" placeholder="Years" title="Years">
+                            <input type="number" name="age_months" id="ageMonthsInput" min="0" max="11" value="0" placeholder="Months" title="Months">
+                            <input type="number" name="age_days" id="ageDaysInput" min="0" max="30" value="0" placeholder="Days" title="Days">
+                        </div>
                     </div>
-                </div>
-
-                <div class="form-group row-group">
-                    <div style="flex: 1;">
+                    <div class="form-group">
                         <label>Gender:</label>
                         <select name="gender" id="genderSelect">
                             <option value="Male">Male</option>
                             <option value="Female">Female</option>
                         </select>
                     </div>
-                    <div style="flex: 1;">
-                        <label>Phone Number:</label>
-                        <input type="text" name="phone" id="phoneInput" placeholder="0771234567" oninput="onPhoneInput()">
-                        <span id="phoneLookupStatus" style="font-size:12px; color:#0f4c81; display:block; margin-top:3px;"></span>
+                    <div class="form-group">
+                        <label>Manual Bill No.:</label>
+                        <input type="text" name="manual_bill_no" id="manualBillInput" inputmode="numeric" maxlength="4" pattern="[0-9]{{1,4}}" placeholder="e.g. 042">
                     </div>
-                </div>
-
-                <div class="form-group row-group">
-                    <div style="flex: 1;">
+                    <div class="form-group span2">
                         <label>Referred Doctor:</label>
                         <select name="doctor" id="doctorSelect" required onchange="toggleDoctorManual()">
                             {doctor_options}
                         </select>
                         <input type="text" name="doctor_manual" id="doctorManual" placeholder="Type doctor name" style="display:none; margin-top:6px;">
                     </div>
-                    <div style="flex: 1;">
+                    <div class="form-group">
                         <label>Collecting Center:</label>
                         <select name="collecting_center" id="centerSelect" required>
                             {center_options}
@@ -5548,7 +7506,7 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
 
                 <div class="form-group">
                     <label>Select Required Tests:</label>
-                    <input type="text" id="testSearchInput" class="test-search" placeholder="Type to search tests..." onkeyup="filterTests()">
+                    <input type="text" id="testSearchInput" class="test-search" placeholder="Search by test name or code... (Enter = tick first match)" onkeyup="filterTests()" autocomplete="off">
                     <div class="test-box" id="testContainer">
                         {test_checkboxes}
                     </div>
@@ -5558,10 +7516,10 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                     </div>
                 </div>
 
-                <button type="submit" class="btn-save">Save & Register Patient</button>
+                <button type="submit" class="btn-save" id="saveBtn">Save & Register Patient</button>
             </form>
         </div>
-        <aside class="reg-side reg-right"><div class="rs-h"><span>Today's Registrations</span><span id="rsN"></span></div><div id="rsList"><em class="rs-empty">Loading...</em></div></aside>
+        {package_box_html}
         </div>
 
         <script>
@@ -5584,11 +7542,11 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                 clearTimeout(phoneLookupTimer);
                 const phone = document.getElementById("phoneInput").value.trim();
                 const status = document.getElementById("phoneLookupStatus");
-                if (phone.length < 7) {{
+                if (phone.replace(/\\D/g, "").length < 9) {{
                     status.textContent = "";
                     return;
                 }}
-                phoneLookupTimer = setTimeout(() => lookupPatientByPhone(phone), 450);
+                phoneLookupTimer = setTimeout(() => lookupPatientByPhone(phone), 350);
             }}
 
             async function lookupPatientByPhone(phone) {{
@@ -5598,7 +7556,8 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                     const res = await fetch("/api/lookup-patient-by-phone?phone=" + encodeURIComponent(phone));
                     const data = await res.json();
                     if (!data.found) {{
-                        status.textContent = "No existing patient found for this number - new record.";
+                        status.textContent = "New patient - no earlier visits with this number.";
+                        status.style.color = "#0f4c81";
                         return;
                     }}
                     if (data.title) document.getElementById("titleSelect").value = data.title;
@@ -5617,7 +7576,8 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                         const centerSel = document.getElementById("centerSelect");
                         if ([...centerSel.options].some(o => o.value === data.collecting_center)) centerSel.value = data.collecting_center;
                     }}
-                    status.textContent = "Existing patient found - fields auto-filled. You can still edit them.";
+                    status.textContent = "Returning patient (" + (data.visits || 1) + " previous visit" + ((data.visits || 1) > 1 ? "s" : "") + ") - details auto-filled. You can still edit them.";
+                    status.style.color = "#15803d";
                 }} catch (err) {{
                     status.textContent = "";
                 }}
@@ -5652,12 +7612,12 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                 const list = document.getElementById("selList");
                 list.innerHTML = "";
                 const unique = new Set();
-                const pkgBoxes = document.querySelectorAll('#testContainer input[name="package_ids"]:checked');
+                const pkgBoxes = document.querySelectorAll('input[name="package_ids"]:checked');
                 const testBoxes = document.querySelectorAll('#testContainer input[name="test_ids"]:checked');
                 testBoxes.forEach(cb => unique.add(String(cb.value)));
 
                 pkgBoxes.forEach(cb => {{
-                    const lab = cb.closest(".test-item");
+                    const lab = cb.closest("[data-pkg-tests]");
                     let tests = [];
                     try {{ tests = JSON.parse(lab.getAttribute("data-pkg-tests") || "[]"); }} catch (e) {{ tests = []; }}
                     tests.forEach(t => unique.add(String(t.id)));
@@ -5714,40 +7674,88 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                 }});
                 if (!pkgBoxes.length && !testBoxes.length) list.innerHTML = '<em style="font-size:12px; color:#64748b;">No tests selected yet</em>';
                 document.getElementById("selCount").textContent = unique.size;
+
+                // Package cards: highlight ticked ones; mark the individual
+                // tests that are already covered by a ticked package.
+                document.querySelectorAll("#pkgList .pk-card").forEach(c => c.classList.toggle("on", c.querySelector("input").checked));
+                const covered = new Set();
+                pkgBoxes.forEach(cb => {{
+                    try {{ JSON.parse(cb.closest("[data-pkg-tests]").getAttribute("data-pkg-tests") || "[]").forEach(t => covered.add(String(t.id))); }} catch (e) {{}}
+                }});
+                document.querySelectorAll("#testContainer .test-item").forEach(item => {{
+                    const cb = item.querySelector('input[name="test_ids"]');
+                    const inPkg = !!cb && covered.has(String(cb.value));
+                    item.classList.toggle("in-pkg", inPkg);
+                    let badge = item.querySelector(".pk-badge");
+                    if (inPkg && !badge) {{ badge = document.createElement("span"); badge.className = "pk-badge"; badge.textContent = "📦 in package"; item.appendChild(badge); }}
+                    if (!inPkg && badge) badge.remove();
+                }});
             }}
             document.getElementById("testContainer").addEventListener("change", updateSelected);
-            document.getElementById("clearSel").onclick = () => {{ document.querySelectorAll('#testContainer input:checked').forEach(c => c.checked = false); updateSelected(); }};
+            const _pkgList = document.getElementById("pkgList");
+            if (_pkgList) _pkgList.addEventListener("change", updateSelected);
+            const _pkgClear = document.getElementById("pkgClear");
+            if (_pkgClear) _pkgClear.onclick = () => {{ document.querySelectorAll('input[name="package_ids"]:checked').forEach(c => c.checked = false); updateSelected(); }};
+            const _pkgSearch = document.getElementById("pkgSearch");
+            if (_pkgSearch) _pkgSearch.addEventListener("input", () => {{
+                const q = _pkgSearch.value.toLowerCase();
+                document.querySelectorAll("#pkgList .pk-card").forEach(c => {{ c.style.display = c.getAttribute("data-name").includes(q) ? "" : "none"; }});
+            }});
+            document.getElementById("clearSel").onclick = () => {{ document.querySelectorAll('#testContainer input:checked, input[name="package_ids"]:checked').forEach(c => c.checked = false); updateSelected(); }};
+
+            // Enter key = move to the next field (instead of submitting the
+            // form). In the test search box, Enter ticks the first visible
+            // match; Enter on an empty search jumps to the Save button.
+            (function () {{
+                const form = document.getElementById("regForm");
+                function fields() {{
+                    return Array.from(form.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]), select'))
+                        .filter(el => !el.disabled && el.offsetParent !== null);
+                }}
+                form.addEventListener("keydown", function (e) {{
+                    if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.altKey || e.isComposing) return;
+                    const el = e.target;
+                    if (el.tagName === "BUTTON" || el.tagName === "TEXTAREA" || el.type === "submit") return;
+                    e.preventDefault();
+                    if (el.id === "testSearchInput") {{
+                        if (el.value.trim() !== "") {{
+                            const first = Array.from(document.querySelectorAll("#testContainer .test-item"))
+                                .find(it => it.style.display !== "none");
+                            if (first) {{
+                                const cb = first.querySelector('input[name="test_ids"]');
+                                if (cb) {{ cb.checked = true; updateSelected(); }}
+                            }}
+                            el.value = ""; filterTests(); el.focus();
+                        }} else {{
+                            document.getElementById("saveBtn").focus();
+                        }}
+                        return;
+                    }}
+                    const list = fields();
+                    const idx = list.indexOf(el);
+                    if (idx > -1 && idx < list.length - 1) {{
+                        const nxt = list[idx + 1];
+                        nxt.focus();
+                        if (nxt.select && nxt.tagName === "INPUT") nxt.select();
+                    }} else {{
+                        document.getElementById("saveBtn").focus();
+                    }}
+                }});
+            }})();
 
             function confirmNoTests() {{
-                const n = document.querySelectorAll('#testContainer input[name="test_ids"]:checked, #testContainer input[name="package_ids"]:checked').length;
+                const n = document.querySelectorAll('#testContainer input[name="test_ids"]:checked, input[name="package_ids"]:checked').length;
                 if (n === 0) return confirm("No tests are selected. Save this patient without any tests?");
                 return true;
             }}
 
             
-(async function loadToday() {{
-    try {{
-        const r = await fetch('/api/registrations/today');
-        const d = await r.json();
-        if (!d.ok) return;
-        const cnt = document.getElementById('rsCount'); if (cnt) cnt.textContent = d.total;
-        const n = document.getElementById('rsN'); if (n) n.textContent = d.total;
-        const list = document.getElementById('rsList'); if (!list) return;
-        list.innerHTML = '';
-        if (!d.items.length) {{ list.innerHTML = '<em class="rs-empty">No patients registered yet today.</em>'; return; }}
-        d.items.forEach(p => {{
-            const row = document.createElement('div'); row.className = 'rs-row';
-            const left = document.createElement('div');
-            const b = document.createElement('b'); b.textContent = p.name;
-            const sm = document.createElement('small'); sm.textContent = p.ref + ' \u00b7 ' + p.time + ' \u00b7 ' + p.tests + ' test(s)';
-            left.appendChild(b); left.appendChild(sm); row.appendChild(left);
-            if (d.can_bill) {{ const a = document.createElement('a'); a.href = '/billing?pid=' + p.id; a.textContent = 'Billing \u2192'; row.appendChild(a); }}
-            list.appendChild(row);
-        }});
-    }} catch (e) {{}}
-}})();
 
-            window.onload = function() {{ autoSelectGender(); updateSelected(); }};
+
+            window.onload = function() {{
+                autoSelectGender(); updateSelected();
+                if (window.innerWidth > 900) {{ const f = document.getElementById("manualBillInput"); if (f) f.focus(); }}
+            }};
         </script>
     </body>
     </html>
@@ -5875,35 +7883,99 @@ async def add_patient_post(request: Request):
         return f"<h3>Database Error: {str(e)}</h3><a href='/add-patient'>Go Back</a>"
 
 
+_RPT_FLAT_CSS = """
+            .container { padding: 0 !important; max-width: none !important; margin: 0 !important; }
+            .filter-box { background: var(--card-bg); padding: 10px 14px !important; border-radius: 12px !important; box-shadow: 0 2px 10px rgba(13,71,161,.06) !important; border: 1px solid var(--border-color); margin-bottom: 12px !important; gap: 10px !important; }
+            .filter-group { gap: 3px !important; }
+            .filter-group label { font-size: 11px !important; font-weight: 800 !important; text-transform: uppercase; letter-spacing: .3px; }
+            .filter-group input, .filter-group select { height: 34px; padding: 0 10px !important; border-radius: 8px !important; font-size: 13px; }
+            .filter-group input:focus, .filter-group select:focus { border-color: var(--btn-color) !important; box-shadow: 0 0 0 3px rgba(15,76,129,.15); }
+            .btn-primary, .btn-secondary { height: 34px; padding: 0 14px !important; border-radius: 8px !important; font-size: 13px !important; font-weight: 700 !important; display: inline-flex !important; align-items: center; gap: 6px; box-sizing: border-box; }
+            .btn-primary:hover, .btn-secondary:hover { filter: brightness(1.1); }
+            .tabs { gap: 6px !important; margin-bottom: 12px !important; flex-wrap: wrap; }
+            .tab-link { padding: 0 14px !important; height: 32px; display: inline-flex; align-items: center; border-radius: 8px !important; font-size: 12.5px !important; font-weight: 700 !important; background: var(--card-bg) !important; color: var(--text-main) !important; border: 1px solid var(--border-color); }
+            .tab-link:hover { border-color: var(--btn-color); }
+            .tab-link.active { background: var(--btn-color) !important; color: #fff !important; border-color: var(--btn-color); }
+            .tab-link.cancelled-tab.active { background: #c0392b !important; border-color: #c0392b; }
+            .summary-cards { gap: 10px !important; margin-bottom: 12px !important; flex-wrap: wrap; }
+            .summary-card { padding: 9px 14px !important; border-radius: 10px !important; box-shadow: none !important; }
+            .summary-card-label { font-size: 11px !important; margin-bottom: 2px !important; }
+            .summary-card-value { font-size: 19px !important; }
+            .report-card { padding: 14px 16px !important; border-radius: 12px !important; box-shadow: 0 2px 10px rgba(13,71,161,.06) !important; }
+            .report-header { margin-bottom: 10px !important; padding-bottom: 8px !important; border-bottom: 1px solid var(--border-color) !important; }
+            .report-header h2, .report-header h3 { font-size: 16px !important; margin: 0 !important; }
+            .report-card table { font-size: 13px; }
+            .report-card th { padding: 7px 10px !important; background: var(--header-bg) !important; color: #fff !important; font-size: 12px !important; font-weight: 700; border-bottom: 0 !important; }
+            .report-card td { padding: 5px 10px !important; }
+            .report-card tbody tr:hover td { background: rgba(15,76,129,.05); }
+            @media print { .report-card th { background: #eee !important; color: #000 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; border-bottom: 1px solid #000 !important; } .report-card td { border-bottom: .5px solid #999 !important; } }
+"""
+
+
+_STD_PAGE_CSS = """
+            body { padding: 0 !important; background: transparent !important; }
+            .container { max-width: 1100px !important; margin: 0 !important; --p:var(--primary,#0f4c81); --c:var(--card,#fff); --tx:var(--text,#1e293b); --mu:var(--muted,#64748b); --bd:var(--border,#e3eaf6); --soft:var(--primary-soft,rgba(13,71,161,.08)); color: var(--tx); }
+            .container .card { background: var(--c) !important; padding: 14px 16px !important; border-radius: 12px !important; border: 1px solid var(--bd); box-shadow: 0 2px 10px rgba(13,71,161,.06) !important; margin-bottom: 14px !important; }
+            .container h2 { color: var(--p) !important; font-size: 16px !important; margin: 0 0 8px !important; font-weight: 800; }
+            .back-link { margin-bottom: 8px !important; font-size: 13px; color: var(--p) !important; }
+            .stat { background: var(--soft) !important; color: var(--p) !important; padding: 2px 10px !important; border-radius: 8px !important; font-size: 12px !important; margin-left: 8px !important; vertical-align: middle; }
+            .tpl-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)) !important; gap: 6px !important; margin: 6px 0 10px !important; }
+            .tpl-btn { background: var(--c) !important; border: 1px solid var(--bd) !important; color: var(--tx) !important; padding: 6px 9px !important; border-radius: 8px !important; font-size: 12px !important; }
+            .tpl-btn:hover { background: var(--soft) !important; border-color: var(--p) !important; }
+            textarea#mkt-msg { min-height: 84px !important; padding: 9px 10px !important; border: 1px solid var(--bd) !important; border-radius: 8px !important; font-size: 13px !important; background: var(--c); color: var(--tx); }
+            .hint { font-size: 11.5px !important; margin: 4px 0 8px !important; }
+            .action-row { gap: 6px !important; margin-top: 8px !important; }
+            .btn { height: 34px; padding: 0 14px !important; border-radius: 8px !important; font-size: 13px !important; font-weight: 700 !important; box-shadow: none; }
+            .btn:hover { filter: brightness(1.08); }
+            .btn-blue { background: var(--p) !important; }
+            .search-box { gap: 8px !important; margin-bottom: 10px !important; }
+            .search-box input { height: 34px; padding: 0 10px !important; border: 1px solid var(--bd) !important; border-radius: 8px !important; font-size: 13px !important; background: var(--c); color: var(--tx); outline: none; }
+            .search-box input:focus { border-color: var(--p) !important; box-shadow: 0 0 0 3px var(--soft); }
+            .search-box button { height: 34px; padding: 0 16px !important; border-radius: 8px !important; font-size: 13px; background: var(--p) !important; }
+            .container table { font-size: 13px; }
+            .container th { padding: 7px 10px !important; background: var(--p) !important; color: #fff !important; font-size: 12px !important; font-weight: 700; text-transform: none; }
+            .container td { padding: 6px 10px !important; border-bottom: 1px solid var(--bd) !important; }
+            .container tbody tr:hover td { background: var(--soft); }
+            .sel-bar { margin-bottom: 6px !important; font-size: 12.5px !important; }
+"""
+
+
 _PACKAGE_CSS = """
-    body { font-family: 'Inter','Segoe UI',system-ui,sans-serif; background: #f4f7fb; padding: 24px; }
-    .pk-wrap { max-width: 1000px; margin: auto; }
-    .pk-card-box { background:#fff; border:1px solid #d8e0ec; border-radius:14px; padding:20px 24px; margin-bottom:20px; box-shadow:0 6px 22px rgba(13,71,161,.07); }
-    .pk-card-box h2 { color:#0d47a1; margin:0 0 12px; font-size:19px; }
-    .pk-back { display:inline-block; margin-bottom:12px; color:#0d47a1; text-decoration:none; font-weight:600; font-size:13px; }
-    .pk-msg { background:#fff7e6; border:1px solid #fcd9a0; color:#92400e; padding:9px 14px; border-radius:8px; margin-bottom:14px; font-weight:600; font-size:13.5px; }
-    .pk-in { width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; font-size:14px; margin-bottom:10px; }
-    .pk-box { border:1px solid #cbd5e1; background:#fafafa; border-radius:8px; padding:8px 10px; max-height:300px; overflow-y:auto; }
-    .pk-test { display:flex; align-items:center; gap:10px; padding:5px 2px; border-bottom:1px dashed #e5e7eb; font-size:13.5px; cursor:pointer; }
-    .pk-test input { width:16px; height:16px; accent-color:#0d47a1; }
-    .pk-tn { flex:1; }
-    .pk-tp { color:#64748b; font-size:12px; }
-    .pk-count { margin:8px 0 12px; font-size:13px; color:#0d47a1; font-weight:600; }
-    .pk-save { background:#27ae60; color:#fff; border:none; padding:11px 22px; border-radius:8px; font-size:14.5px; font-weight:700; cursor:pointer; }
-    .pk-cancel { display:inline-block; margin-left:10px; color:#475569; text-decoration:none; font-size:13.5px; font-weight:600; }
-    .pk-card { border:1px solid #d8e0ec; border-radius:12px; padding:12px 16px; margin-bottom:10px; display:flex; justify-content:space-between; gap:14px; flex-wrap:wrap; align-items:center; background:#fff; }
-    .pk-card:hover { border-color:#9db8e8; box-shadow:0 4px 14px rgba(13,71,161,.10); }
+    .pk-wrap { --p:var(--primary,#0d47a1); --c:var(--card,#fff); --tx:var(--text,#1e293b); --mu:var(--muted,#64748b); --bd:var(--border,#e3eaf6); --soft:var(--primary-soft,rgba(13,71,161,.08)); max-width: 1000px; color: var(--tx); }
+    .pk-card-box { background:var(--c); border:1px solid var(--bd); border-radius:12px; padding:14px 16px; margin-bottom:14px; box-shadow:0 2px 10px rgba(13,71,161,.06); }
+    .pk-card-box h2 { color:var(--p); margin:0 0 10px; font-size:15px; font-weight:800; }
+    .pk-back { display:inline-block; margin-bottom:8px; color:var(--p); text-decoration:none; font-weight:700; font-size:13px; }
+    .pk-msg { background:#e8f5e9; border:1px solid #bbf7d0; color:#166534; padding:8px 12px; border-radius:8px; margin-bottom:12px; font-weight:600; font-size:13px; }
+    .pk-top { display:grid; grid-template-columns: 2fr 1fr 1fr; gap:10px 12px; margin-bottom:10px; }
+    @media (max-width: 760px) { .pk-top { grid-template-columns: 1fr; } }
+    .pk-fl label { display:block; font-size:11.5px; font-weight:800; margin-bottom:3px; color:var(--tx); }
+    .pk-in { width:100%; height:34px; padding:0 10px; border:1px solid var(--bd); border-radius:8px; box-sizing:border-box; font-size:13px; background:var(--c); color:var(--tx); font-family:inherit; outline:none; }
+    .pk-in:focus { border-color:var(--p); box-shadow:0 0 0 3px var(--soft); }
+    .pk-box { border:1px solid var(--bd); background:var(--c); border-radius:8px; padding:4px 10px; max-height:260px; overflow-y:auto; display:grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); column-gap:18px; }
+    .pk-test { display:flex; align-items:center; gap:8px; padding:4px 2px; border-bottom:1px solid var(--bd); font-size:12.5px; cursor:pointer; }
+    .pk-test:hover { background:var(--soft); }
+    .pk-test input { width:15px; height:15px; accent-color:var(--p); flex:none; }
+    .pk-tn { flex:1; min-width:0; }
+    .pk-tp { color:var(--mu); font-size:11px; white-space:nowrap; }
+    .pk-count { margin:8px 0; font-size:12.5px; color:var(--p); font-weight:700; }
+    .pk-hint { font-size:11.5px; color:var(--mu); margin:0 0 10px; }
+    .pk-save { background:#16a34a; color:#fff; border:none; height:34px; padding:0 20px; border-radius:8px; font-size:13px; font-weight:700; cursor:pointer; font-family:inherit; }
+    .pk-save:hover { filter:brightness(1.1); }
+    .pk-cancel { display:inline-block; margin-left:10px; color:var(--mu); text-decoration:none; font-size:13px; font-weight:600; }
+    .pk-card { border:1px solid var(--bd); border-radius:10px; padding:10px 14px; margin-bottom:8px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:center; background:var(--c); }
+    .pk-card:hover { border-color:var(--p); }
     .pk-main { flex:1 1 380px; min-width:0; }
-    .pk-main h3 { margin:0 0 6px; font-size:15px; color:#0d47a1; }
-    .pk-badge { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; border-radius:12px; padding:1px 9px; font-size:11.5px; margin-left:6px; font-weight:700; }
-    .pk-chips { display:flex; flex-wrap:wrap; gap:5px; }
-    .pk-chip { background:#e8f0fe; color:#0d47a1; border:1px solid #c7d9f8; border-radius:6px; padding:2px 8px; font-size:12px; }
-    .pk-meta { margin-top:6px; font-size:12px; color:#5a6b82; }
+    .pk-main h3 { margin:0 0 5px; font-size:14px; color:var(--p); }
+    .pk-badge { background:var(--soft); color:var(--p); border-radius:99px; padding:1px 9px; font-size:11px; margin-left:6px; font-weight:700; }
+    .pk-chips { display:flex; flex-wrap:wrap; gap:4px; }
+    .pk-chip { background:var(--soft); color:var(--p); border-radius:6px; padding:1px 8px; font-size:11.5px; }
+    .pk-meta { margin-top:5px; font-size:11.5px; color:var(--mu); }
     .pk-actions { display:flex; gap:6px; align-items:center; }
-    .pk-btn { display:inline-block; padding:7px 13px; border-radius:8px; font-size:12px; font-weight:600; text-decoration:none; cursor:pointer; border:1px solid transparent; font-family:inherit; }
-    .pk-edit { background:#fff7e6; color:#b45309; border-color:#fcd9a0; }
-    .pk-del { background:#fff; color:#b91c1c; border-color:#f3b4b4; }
-    .pk-del:hover { background:#fee2e2; }
+    .pk-btn { display:inline-flex; align-items:center; height:28px; padding:0 12px; border-radius:7px; font-size:12px; font-weight:700; text-decoration:none; cursor:pointer; border:1px solid var(--bd); background:var(--c); font-family:inherit; }
+    .pk-edit { color:var(--p); }
+    .pk-edit:hover { background:var(--soft); }
+    .pk-del { color:#b91c1c; border-color:#fecaca; }
+    .pk-del:hover { background:#fef2f2; }
 """
 
 
@@ -5962,17 +8034,21 @@ def _package_form_html(action, name_value, tests, selected_ids, button_label, ca
     )
     return f"""
     <form action="{action}" method="post" onsubmit="return pkCheck()">
-        <input type="text" name="package_name" id="pkName" class="pk-in" maxlength="120" required
-               placeholder="Package name (e.g. Full Health Checkup)" value="{html.escape(name_value or '', quote=True)}">
-        <input type="text" id="pkSearch" class="pk-in" placeholder="Search tests to add..." oninput="pkFilter()">
+        <div class="pk-top">
+            <div class="pk-fl"><label for="pkName">Package Name</label>
+                <input type="text" name="package_name" id="pkName" class="pk-in" maxlength="120" required
+                       placeholder="e.g. Full Health Checkup" value="{html.escape(name_value or '', quote=True)}"></div>
+            <div class="pk-fl"><label for="pkPrice">Package Price (Rs.)</label>
+                <input type="number" step="0.01" min="0" name="package_price" id="pkPrice" class="pk-in"
+                       placeholder="Empty = normal prices"
+                       value="{'' if price_value is None else format(float(price_value), 'g')}"></div>
+            <div class="pk-fl"><label for="pkSearch">Find Tests</label>
+                <input type="text" id="pkSearch" class="pk-in" placeholder="Search tests to add..." oninput="pkFilter()"></div>
+        </div>
         <div class="pk-box" id="pkBox">{rows or '<em>No tests found. Create tests first in Manage Tests.</em>'}</div>
         <div class="pk-count">Selected tests: <span id="pkCount">0</span>
             &nbsp;&middot;&nbsp; Sum of normal test prices: Rs. <span id="pkSum">0.00</span></div>
-        <label style="display:block;font-size:13px;font-weight:700;color:#0d47a1;margin-bottom:4px;">Package Price (Rs.)</label>
-        <input type="number" step="0.01" min="0" name="package_price" id="pkPrice" class="pk-in" style="max-width:260px;"
-               placeholder="Leave empty to use the normal test prices"
-               value="{'' if price_value is None else format(float(price_value), 'g')}">
-        <div style="font-size:12px;color:#64748b;margin:-4px 0 12px;">This is the price charged when this package is ticked at registration. It replaces the individual test prices from the main price list.</div>
+        <div class="pk-hint">The package price is charged when the package is ticked at registration and replaces the individual test prices.</div>
         <button type="submit" class="pk-save">{button_label}</button>{cancel_html}
     </form>
     """
@@ -6189,8 +8265,59 @@ def delete_package(package_id: int, request: Request):
 from fastapi import Form
 
 # --- DOCTORS MANAGEMENT ---
+# -------------------------------------------------------------
+# Manage Doctors / Collecting Centers (standard compact layout)
+# patients.doctor stores the doctor CODE and reports/commission join on it,
+# so a doctor that patients still use can no longer be deleted (it used to
+# silently blank the "Referred By" name on their reports).
+# -------------------------------------------------------------
+_ADM_CSS = """
+.adm { max-width: 1100px; }
+.adm-msg { background:#e8f5e9; color:#166534; border:1px solid #bbf7d0; padding:8px 12px; border-radius:8px; margin-bottom:12px; font-weight:600; font-size:13px; }
+.adm-msg.err { background:#fef2f2; color:#b91c1c; border-color:#fecaca; }
+.adm-card { background: var(--card,#fff); border:1px solid var(--border,#e3eaf6); border-radius:12px; padding:14px 16px; box-shadow:0 2px 10px rgba(13,71,161,.06); margin-bottom:14px; color: var(--text,#1e293b); }
+.adm-card h3 { margin:0 0 10px; color: var(--primary,#0d47a1); font-size:15px; font-weight:800; }
+.adm-add { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px,1fr)); gap:10px 12px; align-items:end; }
+.adm label { display:block; font-size:11.5px; font-weight:800; text-transform:uppercase; letter-spacing:.3px; margin-bottom:3px; color: var(--text,#334155); }
+.adm input[type=text], .adm input[type=number] { height:34px; padding:4px 9px; border:1px solid var(--border,#cbd5e1); border-radius:8px; font-size:13px; width:100%; box-sizing:border-box; background: var(--card,#fff); color: var(--text,#1e293b); font-family:inherit; outline:none; }
+.adm input:focus { border-color: var(--primary,#0d47a1); box-shadow:0 0 0 3px var(--primary-soft,rgba(13,71,161,.15)); }
+.adm-btn { height:34px; padding:0 16px; border:0; border-radius:8px; background: var(--primary,#0d47a1); color:#fff; font-weight:800; font-size:13px; cursor:pointer; font-family:inherit; }
+.adm-btn:hover { filter:brightness(1.1); }
+.adm-btn.sm { height:30px; padding:0 12px; font-size:12px; }
+.adm-btn.del { background:#fff; color:#b91c1c; border:1px solid #fecaca; }
+.adm-btn.del[disabled] { opacity:.45; cursor:not-allowed; }
+.adm-table { width:100%; border-collapse:collapse; font-size:13px; }
+.adm-table th { background: var(--primary,#0d47a1); color:#fff; text-align:left; padding:8px 8px; font-size:12px; font-weight:700; }
+.adm-table td { padding:6px 8px; border-bottom:1px solid var(--border,#eef2f8); vertical-align:middle; }
+.adm-table tr:nth-child(even) td { background: var(--primary-soft,rgba(13,71,161,.03)); }
+.adm-table td input[type=text], .adm-table td input[type=number] { height:30px; }
+.adm-code { font-weight:800; color: var(--primary,#0d47a1); white-space:nowrap; }
+.adm-n { text-align:center; font-weight:700; }
+.adm-act { display:flex; gap:6px; align-items:center; margin:0; }
+.adm-empty { text-align:center; color: var(--muted,#64748b); padding:14px; }
+@media (max-width: 760px) { .adm-table { display:block; overflow-x:auto; } }
+"""
+
+
+def _adm_page(title: str, body: str, msg: str = "", err: bool = False) -> HTMLResponse:
+    banner = f'<div class="adm-msg{" err" if err else ""}">{html.escape(msg)}</div>' if msg else ""
+    return HTMLResponse(
+        '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>' + html.escape(title) + '</title>'
+        '<style>' + _ADM_CSS + '</style></head><body><div class="adm">'
+        '<a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>'
+        '<h2>' + html.escape(title) + '</h2>' + banner + body + '</div></body></html>')
+
+
+def _adm_back(path: str, msg: str, err: bool = False):
+    return RedirectResponse(url=f"{path}?msg=" + quote(msg) + ("&err=1" if err else ""), status_code=303)
+
+
+def _adm_clean(v) -> str:
+    return " ".join(str(v or "").split())
+
+
 @app.get("/manage-doctors", response_class=HTMLResponse)
-def manage_doctors(request: Request):
+def manage_doctors(request: Request, msg: str = "", err: int = 0):
     current_user = get_current_user(request)
     if not user_has_access(current_user, "manage_doctors"):
         return render_locked_page("Manage Doctors")
@@ -6198,108 +8325,94 @@ def manage_doctors(request: Request):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM doctors ORDER BY name")
-    doctors = cursor.fetchall()
+    doctors = [dict(d) for d in cursor.fetchall()]
+    cursor.execute("SELECT doctor, COUNT(*) FROM patients WHERE doctor IS NOT NULL AND doctor != '' GROUP BY doctor")
+    used = {str(r[0]): r[1] for r in cursor.fetchall()}
     conn.close()
 
-    rows = "".join([f"""
-        <tr>
-            <td>{d['code']}</td>
-            <td>{d['name']}</td>
-            <td>{d['specialization'] or '-'}</td>
-            <td>{d['phone'] or '-'}</td>
-            <td>
-                <form action="/update-doctor-commission/{d['id']}" method="post" style="display:flex; gap:4px; align-items:center;">
-                    <input type="number" name="commission_rate" step="0.1" min="0" max="100" value="{d['commission_rate'] if 'commission_rate' in d.keys() and d['commission_rate'] is not None else 0}" style="width:60px; padding:4px; border:1px solid #cbd5e1; border-radius:4px; font-size:12px;">
-                    <span style="font-size:12px;">%</span>
-                    <button type="submit" style="background:#0f4c81; color:white; border:none; padding:4px 8px; border-radius:4px; font-size:11px; cursor:pointer;">Save</button>
-                </form>
-            </td>
-            <td style="text-align:center;">
-                <a href="/delete-doctor/{d['id']}" onclick="return confirm('Delete this doctor? Existing patient records/reports that already reference this doctor by name are not affected.');"
-                   style="color:#e53e3e; text-decoration:none; font-weight:700; font-size:12px; background:rgba(229,62,62,0.1); padding:5px 10px; border-radius:5px;">
-                    <i class="fa-solid fa-trash"></i> Delete
-                </a>
-            </td>
-        </tr>
-    """ for d in doctors])
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    rows = ""
+    for d in doctors:
+        did = int(d["id"])
+        n = used.get(str(d.get("code")), 0)
+        rate = d.get("commission_rate")
+        rate = 0 if rate is None else rate
+        del_btn = (
+            f'<button class="adm-btn sm del" form="del{did}" onclick="return confirm(\'Delete this doctor?\')">Delete</button>' if n == 0 else
+            f'<button class="adm-btn sm del" type="button" disabled title="Used by {n} patient(s) - cannot delete">Delete</button>')
+        rows += (
+            '<tr>'
+            f'<td class="adm-code">{esc(d.get("code"))}</td>'
+            f'<td><input type="text" name="name" form="upd{did}" value="{esc(d.get("name"))}" required></td>'
+            f'<td><input type="text" name="specialization" form="upd{did}" value="{esc(d.get("specialization"))}"></td>'
+            f'<td><input type="text" name="phone" form="upd{did}" value="{esc(d.get("phone"))}"></td>'
+            f'<td><input type="number" name="commission_rate" form="upd{did}" step="0.1" min="0" max="100" value="{esc(rate)}" style="width:80px;"></td>'
+            f'<td class="adm-n" title="Patients referred by this doctor">{n}</td>'
+            '<td><div class="adm-act">'
+            f'<button class="adm-btn sm" form="upd{did}">Save</button>{del_btn}'
+            f'<form id="upd{did}" method="post" action="/update-doctor/{did}"></form>'
+            f'<form id="del{did}" method="post" action="/delete-doctor/{did}"></form>'
+            '</div></td></tr>')
+    if not rows:
+        rows = '<tr><td colspan="7" class="adm-empty">No doctors added yet.</td></tr>'
 
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Manage Doctors</title>
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 20px; }}
-            .container {{ max-width: 700px; margin: auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }}
-            .form-group {{ margin-bottom: 12px; }}
-            .form-group label {{ display: block; font-weight: bold; margin-bottom: 5px; font-size: 13px; }}
-            .form-group input {{ width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 5px; box-sizing: border-box; }}
-            .btn {{ background: #0f4c81; color: white; border: none; padding: 10px; width: 100%; border-radius: 5px; font-weight: bold; cursor: pointer; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 20px; }}
-            th, td {{ border: 1px solid #cbd5e1; padding: 8px; text-align: left; font-size: 13px; }}
-            th {{ background: #0f4c81; color: white; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; }}
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
-            <h2 style="color: #0f4c81; margin-top: 0;">Manage Doctors</h2>
-            
-            <form action="/add-doctor" method="post">
-                <div class="form-group">
-                    <label>Doctor Code (e.g., DOC001):</label>
-                    <input type="text" name="code" required placeholder="Enter unique code">
-                </div>
-                <div class="form-group">
-                    <label>Doctor Name:</label>
-                    <input type="text" name="name" required placeholder="Dr. Perera">
-                </div>
-                <div class="form-group">
-                    <label>Specialization:</label>
-                    <input type="text" name="specialization" placeholder="Cardiologist / MBBS">
-                </div>
-                <div class="form-group">
-                    <label>Phone Number:</label>
-                    <input type="text" name="phone" placeholder="0771234567">
-                </div>
-                <div class="form-group">
-                    <label>Commission Rate (%):</label>
-                    <input type="number" name="commission_rate" step="0.1" min="0" max="100" value="0" placeholder="e.g. 10">
-                </div>
-                <button type="submit" class="btn">Add Doctor</button>
-            </form>
+    body = (
+        '<div class="adm-card"><h3>Add Doctor</h3>'
+        '<form action="/add-doctor" method="post" class="adm-add">'
+        '<div><label>Code</label><input type="text" name="code" required placeholder="DOC001" maxlength="20"></div>'
+        '<div><label>Doctor Name</label><input type="text" name="name" required placeholder="Dr. Perera"></div>'
+        '<div><label>Specialization</label><input type="text" name="specialization" placeholder="Cardiologist / MBBS"></div>'
+        '<div><label>Phone</label><input type="text" name="phone" placeholder="0771234567"></div>'
+        '<div><label>Commission %</label><input type="number" name="commission_rate" step="0.1" min="0" max="100" value="0"></div>'
+        '<div><button type="submit" class="adm-btn">+ Add Doctor</button></div>'
+        '</form></div>'
+        '<div class="adm-card"><h3>Existing Doctors</h3>'
+        '<table class="adm-table"><thead><tr><th>Code</th><th>Name</th><th>Specialization</th><th>Phone</th><th>Commission %</th><th style="text-align:center;">Patients</th><th>Action</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table>'
+        '<p style="margin:10px 0 0; font-size:12px; color:var(--muted,#64748b);">The code cannot be changed (patients and reports refer to it). A doctor with patients cannot be deleted - edit the name instead.</p></div>')
+    return _adm_page("Manage Doctors", body, msg, bool(err))
 
-            <h3 style="margin-top: 25px; color: #333;">Existing Doctors</h3>
-            <table>
-                <tr>
-                    <th>Code</th>
-                    <th>Name</th>
-                    <th>Specialization</th>
-                    <th>Phone</th>
-                    <th>Commission %</th>
-                    <th style="text-align:center;">Action</th>
-                </tr>
-                {rows if rows else '<tr><td colspan="6" style="text-align:center;">No doctors added yet.</td></tr>'}
-            </table>
-        </div>
-    </body>
-    </html>
-    """
 
 @app.post("/add-doctor")
-def add_doctor(code: str = Form(...), name: str = Form(...), specialization: str = Form(None), phone: str = Form(None), commission_rate: float = Form(0.0)):
+def add_doctor(request: Request, code: str = Form(...), name: str = Form(...), specialization: str = Form(None), phone: str = Form(None), commission_rate: float = Form(0.0)):
+    if not user_has_access(get_current_user(request), "manage_doctors"):
+        return render_locked_page("Manage Doctors")
+    code, name = _adm_clean(code), _adm_clean(name)
+    if not code or not name:
+        return _adm_back("/manage-doctors", "Code and name are required.", True)
+    commission_rate = max(0.0, min(100.0, commission_rate))
     conn = get_db_connection()
     cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM doctors WHERE LOWER(code) = LOWER(?)", (code,))
+    if cursor.fetchone():
+        conn.close()
+        return _adm_back("/manage-doctors", f"Code '{code}' already exists - use a different code.", True)
     try:
-        cursor.execute("INSERT INTO doctors (code, name, specialization, phone, commission_rate) VALUES (?, ?, ?, ?, ?)", 
-                       (code, name, specialization, phone, commission_rate))
+        cursor.execute("INSERT INTO doctors (code, name, specialization, phone, commission_rate) VALUES (?, ?, ?, ?, ?)",
+                       (code, name, _adm_clean(specialization), _adm_clean(phone), commission_rate))
         conn.commit()
     except sqlite3.IntegrityError:
-        pass # Code එක කලින් තිබුණොත් ignore කරයි
+        conn.close()
+        return _adm_back("/manage-doctors", f"Code '{code}' already exists - use a different code.", True)
     conn.close()
-    return RedirectResponse(url="/manage-doctors", status_code=303)
+    return _adm_back("/manage-doctors", f"Doctor added: {name}")
+
+
+@app.post("/update-doctor/{doctor_id}")
+def update_doctor(doctor_id: int, request: Request, name: str = Form(...), specialization: str = Form(""), phone: str = Form(""), commission_rate: float = Form(0.0)):
+    if not user_has_access(get_current_user(request), "manage_doctors"):
+        return render_locked_page("Manage Doctors")
+    name = _adm_clean(name)
+    if not name:
+        return _adm_back("/manage-doctors", "Name is required.", True)
+    commission_rate = max(0.0, min(100.0, commission_rate))
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE doctors SET name = ?, specialization = ?, phone = ?, commission_rate = ? WHERE id = ?",
+                   (name, _adm_clean(specialization), _adm_clean(phone), commission_rate, doctor_id))
+    conn.commit()
+    conn.close()
+    return _adm_back("/manage-doctors", f"Saved: {name}")
 
 
 @app.post("/update-doctor-commission/{doctor_id}")
@@ -6317,27 +8430,959 @@ def update_doctor_commission(doctor_id: int, request: Request, commission_rate: 
     return RedirectResponse(url="/manage-doctors", status_code=303)
 
 
-@app.get("/delete-doctor/{doctor_id}")
+@app.post("/delete-doctor/{doctor_id}")
 def delete_doctor(doctor_id: int, request: Request):
-    current_user = get_current_user(request)
-    if not user_has_access(current_user, "manage_doctors"):
+    if not user_has_access(get_current_user(request), "manage_doctors"):
         return render_locked_page("Manage Doctors")
-
-    # Safe delete: patients.doctor stores the doctor's NAME as plain text
-    # (not a foreign key to doctors.id), so removing a doctor from this
-    # list only affects future selection - it cannot alter or break any
-    # existing patient record or previously generated report, since those
-    # already have the doctor's name saved directly on them.
     conn = get_db_connection()
     cursor = conn.cursor()
+    cursor.execute("SELECT code, name FROM doctors WHERE id = ?", (doctor_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return _adm_back("/manage-doctors", "Doctor not found.", True)
+    cursor.execute("SELECT COUNT(*) FROM patients WHERE doctor = ?", (row[0],))
+    n = cursor.fetchone()[0]
+    if n:
+        conn.close()
+        return _adm_back("/manage-doctors", f"Cannot delete {row[1]}: {n} patient(s) are referred by this doctor. Edit the name instead.", True)
     cursor.execute("DELETE FROM doctors WHERE id = ?", (doctor_id,))
     conn.commit()
     conn.close()
+    return _adm_back("/manage-doctors", f"Deleted: {row[1]}")
+
+
+@app.get("/delete-doctor/{doctor_id}")
+def delete_doctor_get(doctor_id: int):
+    # Deleting through a plain link is no longer allowed (it can be triggered by accident).
     return RedirectResponse(url="/manage-doctors", status_code=303)
+
+
+# ====================================================================
+# OUT LAB  -  tests sent to another lab (we keep a commission, the rest
+# is paid to the out lab).  Flow:  patient -> pick tests + lab + commission
+# -> Pending Reports -> tick "Received" -> Summary / payments.
+# ====================================================================
+def _ensure_outsource_tables(cursor):
+    cursor.execute("CREATE TABLE IF NOT EXISTS out_labs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, phone TEXT, notes TEXT)")
+    cursor.execute("PRAGMA table_info(out_labs)")
+    if "commission_pct" not in [r[1] for r in cursor.fetchall()]:
+        cursor.execute("ALTER TABLE out_labs ADD COLUMN commission_pct REAL DEFAULT 0")
+    cursor.execute("PRAGMA table_info(out_labs)")
+    if "active" not in [r[1] for r in cursor.fetchall()]:
+        cursor.execute("ALTER TABLE out_labs ADD COLUMN active INTEGER DEFAULT 1")
+    # out_price = the amount we pay the out lab; commission = patient_price - out_price
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS outsource_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            test_id INTEGER NOT NULL,
+            out_lab_id INTEGER NOT NULL,
+            out_price REAL DEFAULT 0,
+            patient_price REAL DEFAULT 0,
+            status TEXT DEFAULT 'Sent',
+            sent_at TEXT,
+            received_at TEXT,
+            received_by TEXT,
+            remarks TEXT,
+            created_at TEXT,
+            UNIQUE(patient_id, test_id)
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_outorders_status ON outsource_orders(status, out_lab_id)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS outsource_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            out_lab_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            paid_at TEXT,
+            note TEXT,
+            paid_by TEXT
+        )
+    """)
+
+
+# Sales use this instead of the full test price: for a test that was sent to an
+# out lab, only the commission (price - amount paid to the lab) is our income.
+_OS_SALES_PRICE = (
+    "(COALESCE(pat.price_override, t.price, 0) - COALESCE((SELECT o.out_price FROM outsource_orders o "
+    "WHERE o.patient_id = pat.patient_id AND o.test_id = pat.test_id AND o.status IN ('Sent','Received')), 0))"
+)
+
+
+_OS_CSS = _ADM_CSS + """
+.adm { max-width: 1250px; }
+.os-tabs { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 12px; }
+.os-tab { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 14px; border:1px solid var(--border,#cbd5e1); border-radius:8px; background:var(--card,#fff); color:var(--text,#334155); font-size:12.5px; font-weight:700; text-decoration:none; }
+.os-tab:hover { border-color: var(--primary,#0d47a1); }
+.os-tab.on { background: var(--primary,#0d47a1); color:#fff; border-color: var(--primary,#0d47a1); }
+.os-tab b { background:rgba(0,0,0,.12); border-radius:10px; padding:0 7px; font-size:11px; line-height:18px; }
+.os-tab.on b { background:rgba(255,255,255,.25); }
+.os-bar { display:flex; gap:8px; flex-wrap:wrap; align-items:end; margin-bottom:10px; }
+.os-bar > div { min-width:150px; }
+.adm select, .adm input[type=date] { height:34px; padding:4px 8px; border:1px solid var(--border,#cbd5e1); border-radius:8px; font-size:13px; background:var(--card,#fff); color:var(--text,#1e293b); box-sizing:border-box; max-width:100%; font-family:inherit; }
+.adm-table td select, .adm-table td input[type=date] { height:30px; width:100%; }
+.os-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:10px; margin-bottom:12px; }
+.os-stat { background:var(--card,#fff); border:1px solid var(--border,#e3eaf6); border-radius:10px; padding:10px 12px; }
+.os-stat span { display:block; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.3px; color:var(--muted,#64748b); }
+.os-stat b { font-size:19px; color:var(--primary,#0d47a1); }
+.os-stat.bad b { color:#b91c1c; }
+.os-pill { display:inline-block; padding:1px 9px; border-radius:10px; font-size:11px; font-weight:800; }
+.os-pill.w { background:#fef3c7; color:#92400e; }
+.os-pill.r { background:#fee2e2; color:#b91c1c; }
+.os-pill.g { background:#dcfce7; color:#166534; }
+.os-pill.x { background:#e5e7eb; color:#475569; }
+.os-sub { font-size:11.5px; color:var(--muted,#64748b); }
+.adm-table th.adm-num, .adm-table td.adm-num { text-align:right; white-space:nowrap; }
+.adm-table th.adm-n, .adm-table td.adm-n { text-align:center; }
+.adm-table td.adm-num, .adm-table th.adm-num { padding-right:14px; }
+.os-wrap { overflow-x:auto; }
+.os-com { width:105px; text-align:right; }
+.os-split { display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:14px; align-items:start; }
+@media (max-width: 900px) { .os-split { grid-template-columns:1fr; } }
+.os-bill { background:var(--card,#fff); border:1px solid var(--border,#e3eaf6); border-radius:12px; padding:14px 16px; position:sticky; top:10px; box-shadow:0 2px 10px rgba(13,71,161,.06); }
+.os-bill h3 { margin:0 0 8px; color:var(--primary,#0d47a1); font-size:15px; font-weight:800; }
+.os-bl { display:flex; justify-content:space-between; gap:10px; padding:5px 0; font-size:13px; border-bottom:1px dashed var(--border,#e3eaf6); }
+.os-bl.big { font-size:15px; font-weight:800; border-bottom:0; padding-top:9px; }
+.os-bl.ok span:last-child { color:#166534; font-weight:800; }
+.os-bl.pay span:last-child { color:#b91c1c; font-weight:800; }
+#osItems { font-size:12.5px; margin-bottom:6px; }
+#osItems div { display:flex; justify-content:space-between; gap:8px; padding:2px 0; }
+.os-bal { font-weight:800; color:var(--primary,#0d47a1); }
+.os-pt { display:flex; gap:16px; flex-wrap:wrap; align-items:center; margin-bottom:10px; font-size:13px; }
+.os-pt b { font-size:15px; }
+.adm-btn.ghost, a.adm-btn.ghost { background:var(--card,#fff); color:var(--primary,#0d47a1); border:1px solid var(--border,#cbd5e1); text-decoration:none; display:inline-flex; align-items:center; }
+.adm-btn.ok { background:#16a34a; }
+"""
+
+
+def _os_today() -> str:
+    return datetime.now(SRI_LANKA_TZ).strftime("%Y-%m-%d")
+
+
+def _os_date(v) -> str:
+    v = (v or "").strip()
+    try:
+        datetime.strptime(v, "%Y-%m-%d")
+        return v
+    except Exception:
+        return _os_today()
+
+
+def _os_money(v) -> str:
+    try:
+        return f"{float(v or 0):,.2f}"
+    except Exception:
+        return "0.00"
+
+
+def _os_float(v) -> float:
+    try:
+        n = float(str(v).replace(",", "").strip() or 0)
+    except Exception:
+        return 0.0
+    return n if n == n and n >= 0 else 0.0
+
+
+def _os_denied(request: Request):
+    if not user_has_access(get_current_user(request), "outsource"):
+        return render_locked_page("Out Lab (Outsourced Tests)")
+    return None
+
+
+def _os_back(tab: str, msg: str, err: bool = False, path: str = "/outsource"):
+    sep = "&" if "?" in path else "?"
+    if path == "/outsource":
+        return RedirectResponse(url=f"/outsource?tab={tab}&msg=" + quote(msg) + ("&err=1" if err else ""), status_code=303)
+    return RedirectResponse(url=f"{path}{sep}msg=" + quote(msg) + ("&err=1" if err else ""), status_code=303)
+
+
+def _os_heal(cursor):
+    """Drop out-lab rows whose patient, test or bill line no longer exists
+    (e.g. removed through Maintenance), so counts and balances stay correct."""
+    cursor.execute(
+        "DELETE FROM outsource_orders WHERE "
+        "NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = outsource_orders.patient_id) OR "
+        "NOT EXISTS (SELECT 1 FROM tests t WHERE t.id = outsource_orders.test_id) OR "
+        "NOT EXISTS (SELECT 1 FROM patient_assigned_tests x WHERE x.patient_id = outsource_orders.patient_id AND x.test_id = outsource_orders.test_id)")
+
+
+def _os_days_since(d: str) -> int:
+    try:
+        return (datetime.now(SRI_LANKA_TZ).date() - datetime.strptime((d or "")[:10], "%Y-%m-%d").date()).days
+    except Exception:
+        return 0
+
+
+_OS_ORDER_SQL = (
+    "SELECT o.*, l.name AS lab_name, t.test_name, t.specimen, "
+    "p.title AS p_title, p.name AS p_name, COALESCE(p.age_years, p.age) AS p_age, p.gender AS p_gender, p.phone AS p_phone, "
+    "COALESCE(p.is_cancelled, 0) AS cancelled "
+    "FROM outsource_orders o "
+    "JOIN out_labs l ON l.id = o.out_lab_id "
+    "JOIN tests t ON t.id = o.test_id "
+    "JOIN patients p ON p.id = o.patient_id "
+)
+
+
+def _os_fetch_orders(cursor, status: str, lab: int, q: str):
+    where, args = ["o.status = ?"], [status]
+    if lab:
+        where.append("o.out_lab_id = ?")
+        args.append(lab)
+    if q:
+        like = f"%{q}%"
+        where.append("(p.name LIKE ? OR CAST(o.patient_id AS TEXT) = ? OR t.test_name LIKE ? OR p.phone LIKE ?)")
+        args += [like, q, like, like]
+    cursor.execute(_OS_ORDER_SQL + "WHERE " + " AND ".join(where) + " ORDER BY o.id DESC LIMIT 500", args)
+    return [dict(r) for r in cursor.fetchall()]
+
+
+def _os_pat_cell(r, esc) -> str:
+    who = (str(r.get("p_title") or "") + " " + str(r.get("p_name") or "")).strip()
+    canc = ' <span class="os-pill x">Cancelled bill</span>' if r.get("cancelled") else ""
+    return (f'<a href="/outsource/patient/{int(r["patient_id"])}" style="color:var(--primary,#0d47a1);font-weight:800;text-decoration:none;">#{int(r["patient_id"])}</a> '
+            f'{esc(who)}{canc}<div class="os-sub">{esc(r.get("p_phone") or "")}</div>')
+
+
+def _os_labs(cursor):
+    cursor.execute("SELECT * FROM out_labs ORDER BY name")
+    return [dict(r) for r in cursor.fetchall()]
+
+
+def _os_shell(body: str, msg: str = "", err: bool = False, title: str = "Out Lab - Outsourced Tests", tab: str = "", counts=None) -> HTMLResponse:
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    counts = counts or {}
+
+    def tl(key, label, icon, n=None):
+        badge = f" <b>{n}</b>" if n is not None else ""
+        return (f'<a class="os-tab{" on" if tab == key else ""}" href="/outsource?tab={key}">'
+                f'<i class="fa-solid {icon}"></i> {label}{badge}</a>')
+
+    tabs = ('<div class="os-tabs">'
+            + tl("patients", "Patients", "fa-user-group")
+            + tl("pending", "Pending Reports", "fa-hourglass-half", counts.get("Sent", 0))
+            + tl("done", "Received", "fa-circle-check", counts.get("Received", 0))
+            + tl("summary", "Summary &amp; Payments", "fa-scale-balanced")
+            + tl("labs", "Out Labs", "fa-flask")
+            + '</div>')
+    banner = f'<div class="adm-msg{" err" if err else ""}">{esc(msg)}</div>' if msg else ""
+    return HTMLResponse(
+        '<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>{esc(title)}</title><style>' + _OS_CSS + '</style></head><body><div class="adm">'
+        '<a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>'
+        f'<h2>{esc(title)}</h2>' + banner + tabs + body + '</div></body></html>')
+
+
+def _os_counts(cursor):
+    cursor.execute("SELECT status, COUNT(*) FROM outsource_orders GROUP BY status")
+    return {r[0]: r[1] for r in cursor.fetchall()}
+
+
+@app.get("/outsource", response_class=HTMLResponse)
+def outsource_page(request: Request, tab: str = "patients", lab: int = 0, q: str = "", only: int = 0, msg: str = "", err: int = 0,
+                   period: str = "month", d1: str = "", d2: str = ""):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    tab = tab if tab in ("patients", "pending", "done", "summary", "labs") else "patients"
+    q = (q or "").strip()
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    me = get_current_user(request).get("username") or ""
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        _ensure_outsource_tables(cursor)
+        _os_heal(cursor)
+        conn.commit()
+    except Exception as exc:
+        print("outsource tables failed:", exc)
+    labs = _os_labs(cursor)
+    lab_opts = "".join(f'<option value="{l["id"]}"{" selected" if l["id"] == lab else ""}>{esc(l["name"])}</option>' for l in labs)
+    counts = _os_counts(cursor)
+    act_opts = "".join(f'<option value="{l["id"]}">{esc(l["name"])}</option>' for l in labs if l.get("active") is None or int(l.get("active")) != 0)
+
+    def filter_bar(tabkey, with_only=False):
+        chk = f'<div><label>&nbsp;</label><label style="text-transform:none;font-size:13px;"><input type="checkbox" name="only" value="1"{" checked" if only else ""}> Only patients with out tests</label></div>' if with_only else ""
+        labsel = "" if with_only else f'<div><label>Out Lab</label><select name="lab"><option value="0">All labs</option>{lab_opts}</select></div>'
+        return (f'<form method="get" action="/outsource" class="os-bar"><input type="hidden" name="tab" value="{tabkey}">'
+                f'<div><label>Search</label><input type="text" name="q" value="{esc(q)}" placeholder="Name / patient # / phone{"" if with_only else " / test"}" autofocus></div>'
+                f'{labsel}{chk}<div><button class="adm-btn" type="submit">Search</button></div></form>')
+
+    body = ""
+    # ------------------------------------------------------------ PATIENTS
+    if tab == "patients":
+        where, args = ["COALESCE(p.is_cancelled, 0) = 0"], []
+        if q:
+            like = f"%{q}%"
+            where.append("(p.name LIKE ? OR CAST(p.id AS TEXT) = ? OR p.phone LIKE ? OR COALESCE(p.manual_bill_no,'') LIKE ?)")
+            args += [like, q, like, like]
+        if only:
+            where.append("EXISTS (SELECT 1 FROM outsource_orders o WHERE o.patient_id = p.id)")
+        cursor.execute(
+            "SELECT p.id, p.title, p.name, p.phone, p.created_at, "
+            "(SELECT COUNT(*) FROM patient_assigned_tests x WHERE x.patient_id = p.id) AS n_tests, "
+            "(SELECT COUNT(*) FROM outsource_orders o WHERE o.patient_id = p.id AND o.status = 'Sent') AS n_sent, "
+            "(SELECT COUNT(*) FROM outsource_orders o WHERE o.patient_id = p.id AND o.status = 'Received') AS n_recv "
+            "FROM patients p WHERE " + " AND ".join(where) + " ORDER BY p.id DESC LIMIT 60", args)
+        rows = ""
+        for r in [dict(x) for x in cursor.fetchall()]:
+            who = (str(r.get("title") or "") + " " + str(r.get("name") or "")).strip()
+            tags = ""
+            if r["n_sent"]:
+                tags += f'<span class="os-pill w">{r["n_sent"]} awaiting report</span> '
+            if r["n_recv"]:
+                tags += f'<span class="os-pill g">{r["n_recv"]} received</span>'
+            rows += (f'<tr><td class="adm-code">#{r["id"]}</td><td><b>{esc(who)}</b><div class="os-sub">{esc(r.get("phone") or "")}</div></td>'
+                     f'<td class="os-sub">{esc(str(r.get("created_at") or "")[:16])}</td><td class="adm-n">{r["n_tests"]}</td><td>{tags}</td>'
+                     f'<td><a class="adm-btn sm" style="text-decoration:none;display:inline-flex;align-items:center;" href="/outsource/patient/{r["id"]}">Send tests out</a></td></tr>')
+        if not rows:
+            rows = '<tr><td colspan="6" class="adm-empty">No patients found.</td></tr>'
+        body = (filter_bar("patients", True)
+                + '<div class="adm-card"><h3>Patients ' + ('(search results)' if q else '(latest 60)') + '</h3>'
+                '<div class="os-wrap"><table class="adm-table"><thead><tr><th>#</th><th>Patient</th><th>Registered</th>'
+                '<th style="text-align:center;">Tests</th><th>Out lab status</th><th></th></tr></thead>'
+                f'<tbody>{rows}</tbody></table></div>'
+                '<p class="os-sub" style="margin-top:8px;">Find the patient, open "Send tests out", tick the tests that go to the other lab, choose the lab and enter your commission.</p></div>')
+
+    # ------------------------------------------------------------ PENDING
+    elif tab == "pending":
+        rows_d = _os_fetch_orders(cursor, "Sent", lab, q)
+        rows = ""
+        for r in rows_d:
+            days = _os_days_since(r.get("sent_at"))
+            cls = "r" if days >= 7 else ("w" if days >= 3 else "g")
+            rows += (
+                f'<tr><td><input type="checkbox" name="ids" value="{r["id"]}" class="os-ck"></td>'
+                f'<td>{_os_pat_cell(r, esc)}</td>'
+                f'<td><b>{esc(r["test_name"])}</b><div class="os-sub">{esc(r.get("specimen") or "")}</div></td>'
+                f'<td>{esc(r["lab_name"])}</td>'
+                f'<td>{esc(str(r.get("sent_at") or "")[:10])}</td>'
+                f'<td><span class="os-pill {cls}">{days} day{"s" if days != 1 else ""}</span></td></tr>')
+        if not rows:
+            rows = '<tr><td colspan="6" class="adm-empty">No pending reports. Everything sent out has come back.</td></tr>'
+        body = (filter_bar("pending")
+                + '<form method="post" action="/outsource/receive"><div class="adm-card"><h3>Pending reports (sent, not yet received)</h3>'
+                '<div class="os-bar"><div><label>Received by</label>'
+                f'<input type="text" name="received_by" value="{esc(me)}" required></div>'
+                f'<div><label>Date</label><input type="date" name="received_date" value="{_os_today()}"></div>'
+                '<div><button class="adm-btn ok" type="submit">Mark ticked as Received</button></div></div>'
+                '<div class="os-wrap"><table class="adm-table"><thead><tr>'
+                '<th style="width:30px;"><input type="checkbox" onclick="var s=this.checked;document.querySelectorAll(\'.os-ck\').forEach(function(c){c.checked=s})"></th>'
+                '<th>Patient</th><th>Test</th><th>Out Lab</th><th>Sent</th><th>Waiting</th></tr></thead>'
+                f'<tbody>{rows}</tbody></table></div>'
+                '<p class="os-sub" style="margin-top:8px;">Amber = 3+ days, red = 7+ days. Tick the reports that came back, check the receiver name and press the button.</p></div></form>')
+
+    # ------------------------------------------------------------ RECEIVED
+    elif tab == "done":
+        rows_d = _os_fetch_orders(cursor, "Received", lab, q)
+        rows = ""
+        for r in rows_d:
+            rows += (
+                f'<tr><td>{_os_pat_cell(r, esc)}</td><td><b>{esc(r["test_name"])}</b></td><td>{esc(r["lab_name"])}</td>'
+                f'<td>{esc(str(r.get("sent_at") or "")[:10])}</td><td>{esc(str(r.get("received_at") or "")[:10])}</td>'
+                f'<td><b>{esc(r.get("received_by"))}</b></td>'
+                f'<td><form method="post" action="/outsource/unreceive/{r["id"]}" onsubmit="return confirm(\'Move back to Pending Reports?\')" style="margin:0;">'
+                f'<button class="adm-btn sm ghost">Undo</button></form></td></tr>')
+        if not rows:
+            rows = '<tr><td colspan="7" class="adm-empty">No received reports yet.</td></tr>'
+        body = (filter_bar("done")
+                + '<div class="adm-card"><h3>Received reports (latest 500)</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+                '<th>Patient</th><th>Test</th><th>Out Lab</th><th>Sent</th><th>Received</th><th>Received by</th><th></th></tr></thead>'
+                f'<tbody>{rows}</tbody></table></div></div>')
+
+    # ------------------------------------------------------------ OUT LABS
+    elif tab == "labs":
+        cursor.execute("SELECT out_lab_id, COUNT(*) FROM outsource_orders GROUP BY out_lab_id")
+        n_orders = {r[0]: r[1] for r in cursor.fetchall()}
+        cursor.execute("SELECT out_lab_id, COUNT(*) FROM outsource_payments GROUP BY out_lab_id")
+        n_pay = {r[0]: r[1] for r in cursor.fetchall()}
+        lrows = ""
+        for l in labs:
+            lid = l["id"]
+            used = (n_orders.get(lid, 0) or 0) + (n_pay.get(lid, 0) or 0)
+            dis = ' disabled title="Has tests or payments recorded - use Deactivate instead"' if used else ""
+            is_act = l.get("active") is None or int(l.get("active")) != 0
+            tog = (f'<button class="adm-btn sm ghost" form="la{lid}">{"Deactivate" if is_act else "Activate"}</button>'
+                   f'<form id="la{lid}" method="post" action="/outsource/lab-active/{lid}"></form>')
+            row_style = "" if is_act else ' style="opacity:.6"'
+            ro = ' readonly title="Locked - this lab already has tests or payments"' if used else ""
+            lock_note = '<div class="os-sub"><i class="fa-solid fa-lock"></i> name &amp; % locked</div>' if used else ""
+            inact_note = "" if is_act else '<div class="os-sub">Inactive - hidden when sending new tests</div>'
+            lrows += (
+                f'<tr{row_style}><td><input type="text" name="name" form="lu{lid}" value="{esc(l["name"])}" required{ro}>{lock_note}{inact_note}</td>'
+                f'<td><input type="number" step="0.01" min="0" max="100" name="commission_pct" form="lu{lid}" value="{float(l.get("commission_pct") or 0):g}" style="width:90px;text-align:right;"{ro}></td>'
+                f'<td><input type="text" name="phone" form="lu{lid}" value="{esc(l.get("phone"))}"></td>'
+                f'<td><input type="text" name="notes" form="lu{lid}" value="{esc(l.get("notes"))}"></td>'
+                f'<td class="adm-n">{n_orders.get(lid, 0)}</td>'
+                f'<td><div class="adm-act"><button class="adm-btn sm" form="lu{lid}">Save</button>{tog}'
+                f'<button class="adm-btn sm del" form="ld{lid}"{dis} onclick="return confirm(\'Delete this out lab?\')">Delete</button>'
+                f'<form id="lu{lid}" method="post" action="/outsource/lab-update/{lid}"></form>'
+                f'<form id="ld{lid}" method="post" action="/outsource/lab-delete/{lid}"></form></div></td></tr>')
+        if not lrows:
+            lrows = '<tr><td colspan="6" class="adm-empty">No out labs yet. Add your first one above.</td></tr>'
+        body = (
+            '<div class="adm-card"><h3>Add Out Lab</h3>'
+            '<form action="/outsource/lab-add" method="post" class="adm-add">'
+            '<div><label>Lab Name</label><input type="text" name="name" required placeholder="e.g. Asiri Central Lab"></div>'
+            '<div><label>Our commission %</label><input type="number" step="0.01" min="0" max="100" name="commission_pct" value="0" required></div>'
+            '<div><label>Phone</label><input type="text" name="phone"></div>'
+            '<div><label>Notes</label><input type="text" name="notes" placeholder="Courier, contact person..."></div>'
+            '<div><button class="adm-btn" type="submit">+ Add Lab</button></div></form></div>'
+            '<div class="adm-card"><h3>Out Labs</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+            '<th>Name</th><th>Our commission %</th><th>Phone</th><th>Notes</th><th style="text-align:center;">Tests sent</th><th>Action</th></tr></thead>'
+            f'<tbody>{lrows}</tbody></table></div>'
+            '<p class="os-sub" style="margin-top:8px;">Edit a row and press Save. Once a lab has tests or payments, its name and commission % are locked (phone and notes can still be edited) and it cannot be deleted (its history and balance must stay correct) - press Deactivate to hide it from new sends instead. '
+            'Changing the % only affects tests sent from now on.</p></div>')
+
+    # ------------------------------------------------------------ SUMMARY
+    else:
+        from datetime import timedelta
+        today = datetime.now(SRI_LANKA_TZ).date()
+        period = period if period in ("today", "yesterday", "week", "month", "lastmonth", "all", "custom") else "month"
+        if period == "today":
+            f_d, t_d = today, today
+        elif period == "yesterday":
+            f_d = t_d = today - timedelta(days=1)
+        elif period == "week":
+            f_d, t_d = today - timedelta(days=today.weekday()), today
+        elif period == "month":
+            f_d, t_d = today.replace(day=1), today
+        elif period == "lastmonth":
+            t_d = today.replace(day=1) - timedelta(days=1)
+            f_d = t_d.replace(day=1)
+        elif period == "custom":
+            f_d = datetime.strptime(_os_date(d1 or str(today.replace(day=1))), "%Y-%m-%d").date()
+            t_d = datetime.strptime(_os_date(d2 or str(today)), "%Y-%m-%d").date()
+            if t_d < f_d:
+                f_d, t_d = t_d, f_d
+        else:
+            f_d = t_d = None
+        if f_d:
+            rng_o, rng_a = " AND substr(o.sent_at,1,10) BETWEEN ? AND ?", [str(f_d), str(t_d)]
+            rng_p, rng_pa = " AND substr(pm.paid_at,1,10) BETWEEN ? AND ?", [str(f_d), str(t_d)]
+            label = str(f_d) if f_d == t_d else f"{f_d} to {t_d}"
+        else:
+            rng_o = rng_p = ""
+            rng_a = rng_pa = []
+            label = "All time"
+        lab_o, lab_a = (" AND o.out_lab_id = ?", [lab]) if lab else ("", [])
+        lab_p = " AND pm.out_lab_id = ?" if lab else ""
+
+        # per-lab, selected period
+        cursor.execute(
+            "SELECT o.out_lab_id, COUNT(*), COALESCE(SUM(o.out_price),0), COALESCE(SUM(o.patient_price),0) FROM outsource_orders o "
+            "WHERE o.status IN ('Sent','Received')" + rng_o + lab_o + " GROUP BY o.out_lab_id", rng_a + lab_a)
+        agg = {r[0]: (r[1], float(r[2]), float(r[3])) for r in cursor.fetchall()}
+        # payments in period (per lab) and everything ever (for the running balance)
+        cursor.execute(
+            "SELECT pm.out_lab_id, COALESCE(SUM(pm.amount),0) FROM outsource_payments pm WHERE 1=1" + rng_p + lab_p + " GROUP BY pm.out_lab_id",
+            rng_pa + ([lab] if lab else []))
+        paid_rng = {r[0]: float(r[1]) for r in cursor.fetchall()}
+        cursor.execute("SELECT out_lab_id, COALESCE(SUM(amount),0) FROM outsource_payments GROUP BY out_lab_id")
+        paid_all = {r[0]: float(r[1]) for r in cursor.fetchall()}
+        cursor.execute(
+            "SELECT out_lab_id, COALESCE(SUM(out_price),0) FROM outsource_orders WHERE status IN ('Sent','Received') GROUP BY out_lab_id")
+        pay_all = {r[0]: float(r[1]) for r in cursor.fetchall()}
+
+        tot_n = 0
+        tot_pay = tot_paid = tot_bill = tot_bal = 0.0
+        prow = ""
+        for l in labs:
+            if lab and l["id"] != lab:
+                continue
+            n, pay, bill = agg.get(l["id"], (0, 0.0, 0.0))
+            pr = paid_rng.get(l["id"], 0.0)
+            bal = pay_all.get(l["id"], 0.0) - paid_all.get(l["id"], 0.0)
+            tot_n += n
+            tot_pay += pay
+            tot_paid += pr
+            tot_bill += bill
+            tot_bal += bal
+            prow += (
+                f'<tr><td><b>{esc(l["name"])}</b><div class="os-sub">{float(l.get("commission_pct") or 0):g}% commission</div></td><td class="adm-n">{n}</td>'
+                f'<td class="adm-num">{_os_money(bill)}</td><td class="adm-num">{_os_money(bill - pay)}</td>'
+                f'<td class="adm-num">{_os_money(pay)}</td><td class="adm-num">{_os_money(pr)}</td>'
+                f'<td class="adm-num"><b style="color:{"#b91c1c" if bal > 0.005 else "#166534"}">{_os_money(bal)}</b></td></tr>')
+        if not prow:
+            prow = '<tr><td colspan="7" class="adm-empty">No out labs yet - add one in the Out Labs tab.</td></tr>'
+
+        # test-wise count
+        cursor.execute(
+            "SELECT t.test_name, l.name, COUNT(*), COALESCE(SUM(o.patient_price),0), COALESCE(SUM(o.out_price),0) "
+            "FROM outsource_orders o JOIN tests t ON t.id = o.test_id JOIN out_labs l ON l.id = o.out_lab_id "
+            "WHERE o.status IN ('Sent','Received')" + rng_o + lab_o + " GROUP BY o.test_id, o.out_lab_id ORDER BY COUNT(*) DESC, t.test_name LIMIT 300",
+            rng_a + lab_a)
+        trows = ""
+        for r in cursor.fetchall():
+            trows += (f'<tr><td><b>{esc(r[0])}</b></td><td>{esc(r[1])}</td><td class="adm-n">{r[2]}</td>'
+                      f'<td class="adm-num">{_os_money(r[3])}</td><td class="adm-num">{_os_money(float(r[3]) - float(r[4]))}</td>'
+                      f'<td class="adm-num">{_os_money(r[4])}</td></tr>')
+        if not trows:
+            trows = '<tr><td colspan="6" class="adm-empty">No tests were sent out in this period.</td></tr>'
+
+        # detail list
+        cursor.execute(
+            _OS_ORDER_SQL + "WHERE o.status IN ('Sent','Received')" + rng_o + lab_o + " ORDER BY o.sent_at DESC, o.id DESC LIMIT 300", rng_a + lab_a)
+        srows = ""
+        for r in [dict(x) for x in cursor.fetchall()]:
+            srows += (f'<tr><td>{esc(str(r.get("sent_at") or "")[:10])}</td><td>{_os_pat_cell(r, esc)}</td><td>{esc(r["test_name"])}</td>'
+                      f'<td>{esc(r["lab_name"])}</td>'
+                      f'<td><span class="os-pill {"g" if r["status"] == "Received" else "w"}">{"Received" if r["status"] == "Received" else "Pending"}</span></td>'
+                      f'<td class="adm-num">{_os_money(r["patient_price"])}</td>'
+                      f'<td class="adm-num">{_os_money(float(r["patient_price"] or 0) - float(r["out_price"] or 0))}</td>'
+                      f'<td class="adm-num">{_os_money(r["out_price"])}</td></tr>')
+        if not srows:
+            srows = '<tr><td colspan="8" class="adm-empty">Nothing in this period.</td></tr>'
+
+        # payments history
+        cursor.execute(
+            "SELECT pm.*, l.name AS lab_name FROM outsource_payments pm JOIN out_labs l ON l.id = pm.out_lab_id WHERE 1=1"
+            + rng_p + lab_p + " ORDER BY pm.id DESC LIMIT 100", rng_pa + ([lab] if lab else []))
+        hist = ""
+        for pm in [dict(r) for r in cursor.fetchall()]:
+            hist += (f'<tr><td>{esc(str(pm.get("paid_at") or "")[:10])}</td><td>{esc(pm["lab_name"])}</td>'
+                     f'<td class="adm-num">{_os_money(pm["amount"])}</td><td>{esc(pm.get("note") or "")}</td><td class="os-sub">{esc(pm.get("paid_by") or "")}</td>'
+                     f'<td><form method="post" action="/outsource/pay-delete/{pm["id"]}" onsubmit="return confirm(\'Delete this payment entry?\')" style="margin:0;">'
+                     f'<button class="adm-btn sm del">Delete</button></form></td></tr>')
+        if not hist:
+            hist = '<tr><td colspan="6" class="adm-empty">No payments in this period.</td></tr>'
+
+        def popt(v, t):
+            return f'<option value="{v}"{" selected" if period == v else ""}>{t}</option>'
+        cust = "" if period == "custom" else ' style="display:none;"'
+        fdv = str(f_d) if f_d else str(today.replace(day=1))
+        tdv = str(t_d) if t_d else str(today)
+        flt = (
+            '<form method="get" action="/outsource" class="os-bar"><input type="hidden" name="tab" value="summary">'
+            f'<div><label>Out Lab</label><select name="lab"><option value="0">All labs</option>{lab_opts}</select></div>'
+            '<div><label>Period</label><select name="period" id="osPer" onchange="document.querySelectorAll(\'.os-cu\').forEach(function(e){e.style.display=this.value===\'custom\'?\'\':\'none\'}.bind(this))">'
+            + popt("today", "Today") + popt("yesterday", "Yesterday") + popt("week", "This week") + popt("month", "This month")
+            + popt("lastmonth", "Last month") + popt("custom", "Custom range") + popt("all", "All time") + '</select></div>'
+            f'<div class="os-cu"{cust}><label>From</label><input type="date" name="d1" value="{fdv}"></div>'
+            f'<div class="os-cu"{cust}><label>To</label><input type="date" name="d2" value="{tdv}"></div>'
+            '<div><button class="adm-btn" type="submit">Show</button></div></form>')
+
+        lname = next((l["name"] for l in labs if l["id"] == lab), "All labs")
+        body = (
+            flt +
+            f'<div class="os-sub" style="margin:-4px 0 8px;"><b>{esc(lname)}</b> &middot; {esc(label)} &middot; by date sent</div>'
+            '<div class="os-cards">'
+            f'<div class="os-stat"><span>Tests sent out</span><b>{tot_n}</b></div>'
+            f'<div class="os-stat"><span>Billed to patients</span><b>{_os_money(tot_bill)}</b></div>'
+            f'<div class="os-stat"><span>Our commission (in sales)</span><b>{_os_money(tot_bill - tot_pay)}</b></div>'
+            f'<div class="os-stat"><span>To pay out labs</span><b>{_os_money(tot_pay)}</b></div>'
+            f'<div class="os-stat"><span>Paid in this period</span><b>{_os_money(tot_paid)}</b></div>'
+            f'<div class="os-stat bad"><span>Balance to pay (all time)</span><b>{_os_money(tot_bal)}</b></div></div>'
+            '<div class="adm-card"><h3>By Out Lab</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+            '<th>Out Lab</th><th style="text-align:center;">Tests</th><th class="adm-num">Billed</th><th class="adm-num">Our commission</th>'
+            '<th class="adm-num">To pay lab</th><th class="adm-num">Paid</th><th class="adm-num">Balance (all time)</th></tr></thead>'
+            f'<tbody>{prow}</tbody></table></div>'
+            '<p class="os-sub" style="margin-top:8px;">Balance = everything owed to the lab so far minus everything paid so far, so it does not depend on the period. Only the commission is added to Sales &amp; Finance.</p></div>'
+            '<div class="adm-card"><h3>Test-wise count</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+            '<th>Test</th><th>Out Lab</th><th style="text-align:center;">Count</th><th class="adm-num">Billed</th><th class="adm-num">Our commission</th><th class="adm-num">To pay lab</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table></div></div>'
+            '<div class="adm-card"><h3>Record a payment to an out lab</h3><form action="/outsource/pay" method="post" class="adm-add">'
+            f'<div><label>Out Lab</label><select name="out_lab_id" required><option value="">- Select -</option>{act_opts}</select></div>'
+            '<div><label>Amount</label><input type="number" step="0.01" min="0.01" name="amount" required></div>'
+            f'<div><label>Date</label><input type="date" name="paid_at" value="{_os_today()}"></div>'
+            '<div><label>Note</label><input type="text" name="note" placeholder="Cash / bank ref..."></div>'
+            '<div><button class="adm-btn" type="submit">Save Payment</button></div></form></div>'
+            '<div class="adm-card"><h3>Payments in this period</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+            '<th>Date</th><th>Out Lab</th><th class="adm-num">Amount</th><th>Note</th><th>By</th><th></th></tr></thead>'
+            f'<tbody>{hist}</tbody></table></div></div>'
+            '<div class="adm-card"><h3>Tests sent (detail, latest 300)</h3><div class="os-wrap"><table class="adm-table"><thead><tr>'
+            '<th>Sent</th><th>Patient</th><th>Test</th><th>Out Lab</th><th>Report</th><th class="adm-num">Billed</th><th class="adm-num">Our commission</th><th class="adm-num">To pay lab</th></tr></thead>'
+            f'<tbody>{srows}</tbody></table></div></div>')
+
+    conn.close()
+    return _os_shell(body, msg, bool(err), tab=tab, counts=counts)
+
+
+# ---------------------------------------------- one patient: send tests out
+@app.get("/outsource/patient/{pid}", response_class=HTMLResponse)
+def outsource_patient(request: Request, pid: int, msg: str = "", err: int = 0):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_outsource_tables(cursor)
+    cursor.execute("SELECT * FROM patients WHERE id = ?", (pid,))
+    prow = cursor.fetchone()
+    if not prow:
+        conn.close()
+        return _os_shell('<div class="adm-card">Patient not found.</div>', tab="patients", counts={})
+    p = dict(prow)
+    labs = _os_labs(cursor)
+    cursor.execute(
+        "SELECT pat.test_id, t.test_name, t.specimen, MIN(COALESCE(pat.price_override, t.price, 0)) AS price "
+        "FROM patient_assigned_tests pat JOIN tests t ON t.id = pat.test_id WHERE pat.patient_id = ? "
+        "GROUP BY pat.test_id ORDER BY MIN(pat.id)", (pid,))
+    tests = [dict(r) for r in cursor.fetchall()]
+    cursor.execute(_OS_ORDER_SQL + "WHERE o.patient_id = ? AND o.status IN ('Sent','Received')", (pid,))
+    orders = {r["test_id"]: r for r in (dict(x) for x in cursor.fetchall())}
+    # remember the last lab + commission used for each test
+    last = {}
+    if tests:
+        ids = [t["test_id"] for t in tests]
+        cursor.execute(
+            "SELECT test_id, out_lab_id, COALESCE(patient_price,0) - COALESCE(out_price,0) FROM outsource_orders "
+            "WHERE status IN ('Sent','Received') AND test_id IN (" + ",".join("?" * len(ids)) + ") ORDER BY id", ids)
+        for r in cursor.fetchall():
+            last[r[0]] = (r[1], float(r[2]))
+    counts = _os_counts(cursor)
+    conn.close()
+
+    who = (str(p.get("title") or "") + " " + str(p.get("name") or "")).strip()
+    rows = ""
+    can_send = False
+    for t in tests:
+        tid = t["test_id"]
+        price = float(t["price"] or 0)
+        o = orders.get(tid)
+        if o:
+            comm = float(o["patient_price"] or 0) - float(o["out_price"] or 0)
+            if o["status"] == "Received":
+                st = f'<span class="os-pill g">Received</span><div class="os-sub">{esc(o.get("received_by"))} - {esc(str(o.get("received_at") or "")[:10])}</div>'
+                act = ""
+            else:
+                st = '<span class="os-pill w">Awaiting report</span>'
+                act = (f'<form method="post" action="/outsource/remove/{o["id"]}" onsubmit="return confirm(\'Remove this out-lab entry?\')" style="margin:0;">'
+                       '<button class="adm-btn sm del">Remove</button></form>')
+            rows += (f'<tr><td></td><td><b>{esc(t["test_name"])}</b><div class="os-sub">{esc(t.get("specimen") or "")}</div></td>'
+                     f'<td class="adm-num">{_os_money(price)}</td><td>{esc(o["lab_name"])}<div class="os-sub">sent {esc(str(o.get("sent_at") or "")[:10])}</div></td>'
+                     f'<td class="adm-num">{_os_money(comm)}</td><td class="adm-num"><b>{_os_money(o["out_price"])}</b></td><td>{st}</td><td>{act}</td></tr>')
+        else:
+            can_send = True
+            rows += (f'<tr><td><input type="checkbox" name="test_ids" value="{tid}" class="os-pick" data-name="{esc(t["test_name"])}" data-price="{price:.2f}"></td>'
+                     f'<td><b>{esc(t["test_name"])}</b><div class="os-sub">{esc(t.get("specimen") or "")}</div></td>'
+                     f'<td class="adm-num">{_os_money(price)}</td><td class="os-sub">Not sent</td>'
+                     f'<td class="adm-num os-c">-</td><td class="adm-num os-bal os-b">-</td><td></td><td></td></tr>')
+    if not rows:
+        rows = '<tr><td colspan="8" class="adm-empty">This patient has no tests.</td></tr>'
+
+    lab_default = next((lc[0] for tid, lc in last.items() if tid in {t["test_id"] for t in tests}), 0)
+    labs = [l for l in labs if l.get("active") is None or int(l.get("active")) != 0]
+    lab_opts = "".join(
+        f'<option value="{l["id"]}" data-pct="{float(l.get("commission_pct") or 0):g}"{" selected" if l["id"] == lab_default else ""}>'
+        f'{esc(l["name"])} ({float(l.get("commission_pct") or 0):g}%)</option>' for l in labs)
+    cancelled = int(p.get("is_cancelled") or 0)
+    if cancelled:
+        bill = '<div class="os-bill"><div class="adm-msg err" style="margin:0;">This bill is cancelled - out-lab entries cannot be added.</div></div>'
+    elif not can_send:
+        bill = '<div class="os-bill"><h3>Out Lab Bill</h3><div class="os-sub">All tests of this patient are already sent out.</div></div>'
+    elif not labs:
+        bill = '<div class="os-bill"><div class="adm-msg err" style="margin:0;">Add an out lab first (Out Labs tab).</div></div>'
+    else:
+        bill = (
+            '<div class="os-bill"><h3>Out Lab Bill</h3>'
+            f'<div><label>Out Lab</label><select name="out_lab_id" id="osLab" required style="width:100%;"><option value="" data-pct="0">- Select lab -</option>{lab_opts}</select></div>'
+            f'<div style="margin-top:8px;"><label>Sent date</label><input type="date" name="sent_date" value="{_os_today()}" style="width:100%;"></div>'
+            '<div style="margin:12px 0 4px;font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.3px;color:var(--muted,#64748b);">Selected tests</div>'
+            '<div id="osItems"><span class="os-sub">Tick tests on the left</span></div>'
+            '<div class="os-bl"><span>Total (bill price)</span><span id="osTot">0.00</span></div>'
+            '<div class="os-bl"><span>Commission rate</span><span id="osPct">0%</span></div>'
+            '<div class="os-bl ok"><span>Our commission</span><span id="osCom">0.00</span></div>'
+            '<div class="os-bl big pay"><span>Pay to out lab</span><span id="osPay">0.00</span></div>'
+            '<button class="adm-btn" type="submit" style="width:100%;margin-top:12px;">Save &amp; mark as sent</button></div>')
+    js = """<script>
+function osFmt(n){return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function osCalc(){
+ var sel=document.getElementById('osLab'); if(!sel) return;
+ var pct=parseFloat(sel.options[sel.selectedIndex].dataset.pct)||0, tot=0, com=0, items='';
+ document.querySelectorAll('.os-pick').forEach(function(ck){
+  var tr=ck.closest('tr'), c=tr.querySelector('.os-c'), b=tr.querySelector('.os-b');
+  if(ck.checked){var p=parseFloat(ck.dataset.price)||0, cm=Math.round(p*pct)/100; tot+=p; com+=cm;
+   c.textContent=osFmt(cm); b.textContent=osFmt(p-cm); items+='<div><span>'+ck.dataset.name+'</span><span>'+osFmt(p)+'</span></div>';}
+  else{c.textContent='-'; b.textContent='-';}
+ });
+ document.getElementById('osItems').innerHTML=items||'<span class="os-sub">Tick tests on the left</span>';
+ document.getElementById('osTot').textContent=osFmt(tot); document.getElementById('osPct').textContent=pct+'%';
+ document.getElementById('osCom').textContent=osFmt(com); document.getElementById('osPay').textContent=osFmt(tot-com);
+}
+document.querySelectorAll('.os-pick').forEach(function(c){c.addEventListener('change',osCalc);});
+var _l=document.getElementById('osLab'); if(_l) _l.addEventListener('change',osCalc); osCalc();
+</script>"""
+    body = (
+        '<div class="adm-card"><div class="os-pt">'
+        f'<span><b>#{pid} {esc(who)}</b></span><span class="os-sub">{esc(p.get("phone") or "")}</span>'
+        f'<span class="os-sub">Registered {esc(str(p.get("created_at") or "")[:16])}</span>'
+        f'<a class="adm-btn sm ghost" href="/patient-results/{pid}">Open results page</a>'
+        '<a class="adm-btn sm ghost" href="/outsource?tab=patients">&larr; Back to patients</a></div>'
+        '<form method="post" action="/outsource/send/' + str(pid) + '"><div class="os-split"><div>'
+        '<div class="os-wrap"><table class="adm-table"><thead><tr><th style="width:30px;"></th><th>Test</th>'
+        '<th class="adm-num">Bill price</th><th>Out lab</th><th class="adm-num">Our commission</th><th class="adm-num">To pay lab</th><th>Status</th><th></th></tr></thead>'
+        f'<tbody>{rows}</tbody></table></div>'
+        '<p class="os-sub" style="margin-top:8px;">Tick the tests that go out and choose the lab. Our commission is worked out from the lab\'s commission %, '
+        'the rest is what we pay the out lab. Only the commission is added to your sales.</p></div>'
+        + bill + '</div></form></div>' + js)
+    return _os_shell(body, msg, bool(err), tab="patients", counts=counts)
+
+
+@app.post("/outsource/send/{pid}")
+async def outsource_send(request: Request, pid: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    back = f"/outsource/patient/{pid}"
+    form = await request.form()
+    picked = [int(x) for x in form.getlist("test_ids") if str(x).isdigit()]
+    try:
+        lab_id = int(form.get("out_lab_id") or 0)
+    except Exception:
+        lab_id = 0
+    if not picked:
+        return _os_back("", "Tick at least one test.", True, back)
+    if not lab_id:
+        return _os_back("", "Choose the out lab.", True, back)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_outsource_tables(cursor)
+    cursor.execute("SELECT COALESCE(is_cancelled, 0) FROM patients WHERE id = ?", (pid,))
+    prow = cursor.fetchone()
+    if not prow or prow[0]:
+        conn.close()
+        return _os_back("", "Patient not found or bill cancelled.", True, back)
+    cursor.execute("SELECT COALESCE(commission_pct, 0) FROM out_labs WHERE id = ? AND COALESCE(active, 1) != 0", (lab_id,))
+    lrow = cursor.fetchone()
+    if not lrow:
+        conn.close()
+        return _os_back("", "Lab not found.", True, back)
+    pct = min(100.0, max(0.0, float(lrow[0] or 0)))
+    cursor.execute(
+        "SELECT pat.test_id, MIN(COALESCE(pat.price_override, t.price, 0)) FROM patient_assigned_tests pat "
+        "JOIN tests t ON t.id = pat.test_id WHERE pat.patient_id = ? GROUP BY pat.test_id", (pid,))
+    prices = {r[0]: float(r[1] or 0) for r in cursor.fetchall()}
+    d = _os_date(form.get("sent_date"))
+    saved = 0
+    for tid in picked:
+        if tid not in prices:
+            continue
+        price = prices[tid]
+        comm = round(price * pct / 100.0, 2)
+        cursor.execute("SELECT status FROM outsource_orders WHERE patient_id = ? AND test_id = ?", (pid, tid))
+        ex = cursor.fetchone()
+        if ex and ex[0] in ("Sent", "Received"):
+            continue
+        cursor.execute("DELETE FROM outsource_orders WHERE patient_id = ? AND test_id = ?", (pid, tid))
+        cursor.execute(
+            "INSERT INTO outsource_orders (patient_id, test_id, out_lab_id, out_price, patient_price, status, sent_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'Sent', ?, datetime('now'))",
+            (pid, tid, lab_id, round(price - comm, 2), price, d))
+        saved += 1
+    conn.commit()
+    conn.close()
+    return _os_back("", f"{saved} test(s) saved as sent to the out lab.", False, back)
+
+
+@app.post("/outsource/remove/{oid}")
+def outsource_remove(request: Request, oid: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT patient_id FROM outsource_orders WHERE id = ? AND status = 'Sent'", (oid,))
+    r = cursor.fetchone()
+    if r:
+        cursor.execute("DELETE FROM outsource_orders WHERE id = ?", (oid,))
+        conn.commit()
+    conn.close()
+    if not r:
+        return _os_back("patients", "Entry not found (received entries must be undone first).", True)
+    return _os_back("", "Removed.", False, f"/outsource/patient/{r[0]}")
+
+
+# ------------------------------------------------------------- reports
+@app.post("/outsource/receive")
+async def outsource_receive(request: Request):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    form = await request.form()
+    ids = [int(x) for x in form.getlist("ids") if str(x).isdigit()]
+    who = _adm_clean(form.get("received_by"))
+    if not ids:
+        return _os_back("pending", "Tick at least one report.", True)
+    if not who:
+        return _os_back("pending", "Enter the name of the person who received the report.", True)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE outsource_orders SET status = 'Received', received_at = ?, received_by = ? WHERE status = 'Sent' AND id IN (" + ",".join("?" * len(ids)) + ")",
+        [_os_date(form.get("received_date")), who] + ids)
+    conn.commit()
+    conn.close()
+    return _os_back("pending", f"{len(ids)} report(s) marked as received.")
+
+
+@app.post("/outsource/unreceive/{oid}")
+def outsource_unreceive(request: Request, oid: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE outsource_orders SET status = 'Sent', received_at = NULL, received_by = NULL WHERE id = ? AND status = 'Received'", (oid,))
+    conn.commit()
+    conn.close()
+    return _os_back("done", "Moved back to Pending Reports.")
+
+
+# --------------------------------------------------------------- labs
+@app.post("/outsource/lab-add")
+def outsource_lab_add(request: Request, name: str = Form(""), phone: str = Form(""), notes: str = Form(""), commission_pct: str = Form("0")):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    name = _adm_clean(name)
+    if not name:
+        return _os_back("labs", "Lab name is required.", True)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_outsource_tables(cursor)
+    cursor.execute("SELECT 1 FROM out_labs WHERE LOWER(name) = LOWER(?)", (name,))
+    if cursor.fetchone():
+        conn.close()
+        return _os_back("labs", "That lab already exists.", True)
+    cursor.execute("INSERT INTO out_labs (name, phone, notes, commission_pct) VALUES (?, ?, ?, ?)",
+                   (name, _adm_clean(phone), _adm_clean(notes), min(100.0, _os_float(commission_pct))))
+    conn.commit()
+    conn.close()
+    return _os_back("labs", "Out lab added.")
+
+
+@app.post("/outsource/lab-update/{lab_id}")
+def outsource_lab_update(request: Request, lab_id: int, name: str = Form(""), phone: str = Form(""), notes: str = Form(""), commission_pct: str = Form("0")):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    name = _adm_clean(name)
+    if not name:
+        return _os_back("labs", "Lab name is required.", True)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM out_labs WHERE LOWER(name) = LOWER(?) AND id != ?", (name, lab_id))
+    if cursor.fetchone():
+        conn.close()
+        return _os_back("labs", "Another lab already uses that name.", True)
+    cursor.execute(
+        "SELECT (SELECT COUNT(*) FROM outsource_orders WHERE out_lab_id = ?) + (SELECT COUNT(*) FROM outsource_payments WHERE out_lab_id = ?)",
+        (lab_id, lab_id))
+    if (cursor.fetchone()[0] or 0) > 0:
+        # name and commission % are locked once the lab has history
+        cursor.execute("UPDATE out_labs SET phone = ?, notes = ? WHERE id = ?", (_adm_clean(phone), _adm_clean(notes), lab_id))
+        conn.commit()
+        conn.close()
+        return _os_back("labs", "Phone and notes saved. Name and commission % are locked because this lab already has tests or payments.")
+    cursor.execute("UPDATE out_labs SET name = ?, phone = ?, notes = ?, commission_pct = ? WHERE id = ?",
+                   (name, _adm_clean(phone), _adm_clean(notes), min(100.0, _os_float(commission_pct)), lab_id))
+    conn.commit()
+    conn.close()
+    return _os_back("labs", "Out lab updated. New sends use the new %; tests already sent keep their amounts.")
+
+
+@app.post("/outsource/lab-active/{lab_id}")
+def outsource_lab_active(request: Request, lab_id: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE out_labs SET active = CASE WHEN COALESCE(active, 1) = 0 THEN 1 ELSE 0 END WHERE id = ?", (lab_id,))
+    conn.commit()
+    conn.close()
+    return _os_back("labs", "Lab status changed.")
+
+
+@app.post("/outsource/lab-delete/{lab_id}")
+def outsource_lab_delete(request: Request, lab_id: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT (SELECT COUNT(*) FROM outsource_orders WHERE out_lab_id = ?) + (SELECT COUNT(*) FROM outsource_payments WHERE out_lab_id = ?)",
+        (lab_id, lab_id))
+    if (cursor.fetchone()[0] or 0) > 0:
+        conn.close()
+        return _os_back("labs", "This lab has tests or payments recorded and cannot be deleted.", True)
+    cursor.execute("DELETE FROM out_labs WHERE id = ?", (lab_id,))
+    conn.commit()
+    conn.close()
+    return _os_back("labs", "Out lab deleted.")
+
+
+# ----------------------------------------------------------- payments
+@app.post("/outsource/pay")
+def outsource_pay(request: Request, out_lab_id: int = Form(0), amount: str = Form(""), paid_at: str = Form(""), note: str = Form("")):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    amt = _os_float(amount)
+    if not out_lab_id or amt <= 0:
+        return _os_back("summary", "Choose a lab and enter an amount.", True)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM out_labs WHERE id = ?", (out_lab_id,))
+    if not cursor.fetchone():
+        conn.close()
+        return _os_back("summary", "Lab not found.", True)
+    cursor.execute("INSERT INTO outsource_payments (out_lab_id, amount, paid_at, note, paid_by) VALUES (?, ?, ?, ?, ?)",
+                   (out_lab_id, amt, _os_date(paid_at), _adm_clean(note), get_current_user(request).get("username") or ""))
+    conn.commit()
+    conn.close()
+    return _os_back("summary", "Payment recorded.")
+
+
+@app.post("/outsource/pay-delete/{pid}")
+def outsource_pay_delete(request: Request, pid: int):
+    denied = _os_denied(request)
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM outsource_payments WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+    return _os_back("summary", "Payment deleted.")
+
+
+def _os_patient_panel(cursor, patient_id: int) -> str:
+    """Small card for the patient result page listing tests sent to an out lab."""
+    try:
+        cursor.execute(_OS_ORDER_SQL + "WHERE o.patient_id = ? AND o.status IN ('Sent','Received') ORDER BY o.id", (patient_id,))
+        rows = [dict(r) for r in cursor.fetchall()]
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    items = ""
+    for r in rows:
+        st = r["status"]
+        pill = "background:#dcfce7;color:#166534;" if st == "Received" else "background:#fef3c7;color:#92400e;"
+        if st == "Received":
+            extra = f'received by {esc(r.get("received_by"))} on {esc(str(r.get("received_at") or "")[:10])}'
+        else:
+            extra = f'sent {esc(str(r.get("sent_at") or "")[:10])} - waiting for report'
+        items += (f'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:5px 0;border-top:1px solid #e2e8f0;font-size:12.5px;">'
+                  f'<b>{esc(r["test_name"])}</b> <span style="color:#64748b;">&rarr; {esc(r["lab_name"])}</span>'
+                  f'<span style="{pill}padding:1px 9px;border-radius:10px;font-size:11px;font-weight:800;">{esc("Report received" if st == "Received" else "Out lab - pending")}</span>'
+                  f'<span style="color:#64748b;">{extra}</span></div>')
+    return ('<div style="background:#fff;border:1px solid #c3d2ea;border-radius:10px;padding:10px 14px;margin-bottom:14px;">'
+            '<div style="font-weight:800;color:#0d47a1;font-size:13px;margin-bottom:4px;"><i class="fa-solid fa-truck-medical"></i> Tests sent to out lab '
+            f'<a href="/outsource/patient/{int(patient_id)}" style="font-weight:600;font-size:12px;margin-left:8px;">manage</a></div>'
+            + items + '</div>')
+
 
 # --- COLLECTING CENTERS MANAGEMENT ---
 @app.get("/manage-centers", response_class=HTMLResponse)
-def manage_centers(request: Request):
+def manage_centers(request: Request, msg: str = "", err: int = 0):
     current_user = get_current_user(request)
     if not user_has_access(current_user, "manage_centers"):
         return render_locked_page("Manage Centers")
@@ -6345,106 +9390,95 @@ def manage_centers(request: Request):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM collecting_centers ORDER BY center_name")
-    centers = cursor.fetchall()
+    centers = [dict(c) for c in cursor.fetchall()]
+    cursor.execute("SELECT COALESCE(NULLIF(collecting_center, ''), center), COUNT(*) FROM patients GROUP BY 1")
+    used = {str(r[0]).strip().lower(): r[1] for r in cursor.fetchall() if r[0]}
     conn.close()
 
-    rows = "".join([f"""
-        <tr>
-            <td>{c['center_name']}</td>
-            <td>{c['location'] or '-'}</td>
-            <td>{c['phone'] or '-'}</td>
-            <td style="text-align:center;">
-                <a href="/delete-center/{c['id']}" onclick="return confirm('Delete this collecting center? Existing patient records/reports that already reference this center by name are not affected.');"
-                   style="color:#e53e3e; text-decoration:none; font-weight:700; font-size:12px; background:rgba(229,62,62,0.1); padding:5px 10px; border-radius:5px;">
-                    <i class="fa-solid fa-trash"></i> Delete
-                </a>
-            </td>
-        </tr>
-    """ for c in centers])
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    rows = ""
+    for c in centers:
+        cid = int(c["id"])
+        n = used.get(str(c.get("center_name") or "").strip().lower(), 0)
+        rows += (
+            '<tr>'
+            f'<td class="adm-code">{esc(c.get("center_name"))}</td>'
+            f'<td><input type="text" name="location" form="upd{cid}" value="{esc(c.get("location"))}"></td>'
+            f'<td><input type="text" name="phone" form="upd{cid}" value="{esc(c.get("phone"))}"></td>'
+            f'<td class="adm-n" title="Patients registered at this center">{n}</td>'
+            '<td><div class="adm-act">'
+            f'<button class="adm-btn sm" form="upd{cid}">Save</button>'
+            f'<button class="adm-btn sm del" form="del{cid}" onclick="return confirm(\'Delete this collecting center? Existing patients keep the center name.\')">Delete</button>'
+            f'<form id="upd{cid}" method="post" action="/update-center/{cid}"></form>'
+            f'<form id="del{cid}" method="post" action="/delete-center/{cid}"></form>'
+            '</div></td></tr>')
+    if not rows:
+        rows = '<tr><td colspan="5" class="adm-empty">No collecting centers added yet.</td></tr>'
 
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Manage Collecting Centers</title>
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 20px; }}
-            .container {{ max-width: 700px; margin: auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }}
-            .form-group {{ margin-bottom: 12px; }}
-            .form-group label {{ display: block; font-weight: bold; margin-bottom: 5px; font-size: 13px; }}
-            .form-group input {{ width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 5px; box-sizing: border-box; }}
-            .btn {{ background: #27ae60; color: white; border: none; padding: 10px; width: 100%; border-radius: 5px; font-weight: bold; cursor: pointer; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 20px; }}
-            th, td {{ border: 1px solid #cbd5e1; padding: 8px; text-align: left; font-size: 13px; }}
-            th {{ background: #27ae60; color: white; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; }}
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
-            <h2 style="color: #27ae60; margin-top: 0;">Manage Collecting Centers</h2>
-            
-            <form action="/add-center" method="post">
-                <div class="form-group">
-                    <label>Center Name:</label>
-                    <input type="text" name="center_name" required placeholder="Main Branch / City Lab Negombo">
-                </div>
-                <div class="form-group">
-                    <label>Location / Address:</label>
-                    <input type="text" name="location" placeholder="Town Hall, Colombo">
-                </div>
-                <div class="form-group">
-                    <label>Phone Number:</label>
-                    <input type="text" name="phone" placeholder="0312233445">
-                </div>
-                <button type="submit" class="btn">Add Collecting Center</button>
-            </form>
+    body = (
+        '<div class="adm-card"><h3>Add Collecting Center</h3>'
+        '<form action="/add-center" method="post" class="adm-add">'
+        '<div><label>Center Name</label><input type="text" name="center_name" required placeholder="Main Branch / City Lab Negombo"></div>'
+        '<div><label>Location / Address</label><input type="text" name="location" placeholder="Town Hall, Colombo"></div>'
+        '<div><label>Phone</label><input type="text" name="phone" placeholder="0312233445"></div>'
+        '<div><button type="submit" class="adm-btn">+ Add Center</button></div>'
+        '</form></div>'
+        '<div class="adm-card"><h3>Existing Centers</h3>'
+        '<table class="adm-table"><thead><tr><th>Center Name</th><th>Location</th><th>Phone</th><th style="text-align:center;">Patients</th><th>Action</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table>'
+        '<p style="margin:10px 0 0; font-size:12px; color:var(--muted,#64748b);">The center name cannot be changed (patients keep the name they were registered with). Deleting a center only removes it from the dropdown.</p></div>')
+    return _adm_page("Manage Collecting Centers", body, msg, bool(err))
 
-            <h3 style="margin-top: 25px; color: #333;">Existing Centers</h3>
-            <table>
-                <tr>
-                    <th>Center Name</th>
-                    <th>Location</th>
-                    <th>Phone</th>
-                    <th style="text-align:center;">Action</th>
-                </tr>
-                {rows if rows else '<tr><td colspan="4" style="text-align:center;">No collecting centers added yet.</td></tr>'}
-            </table>
-        </div>
-    </body>
-    </html>
-    """
 
 @app.post("/add-center")
-def add_center(center_name: str = Form(...), location: str = Form(None), phone: str = Form(None)):
+def add_center(request: Request, center_name: str = Form(...), location: str = Form(None), phone: str = Form(None)):
+    if not user_has_access(get_current_user(request), "manage_centers"):
+        return render_locked_page("Manage Centers")
+    center_name = _adm_clean(center_name)
+    if not center_name:
+        return _adm_back("/manage-centers", "Center name is required.", True)
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("INSERT INTO collecting_centers (center_name, location, phone) VALUES (?, ?, ?)", 
-                   (center_name, location, phone))
+    cursor.execute("SELECT 1 FROM collecting_centers WHERE LOWER(TRIM(center_name)) = LOWER(?)", (center_name,))
+    if cursor.fetchone():
+        conn.close()
+        return _adm_back("/manage-centers", f"'{center_name}' already exists.", True)
+    cursor.execute("INSERT INTO collecting_centers (center_name, location, phone) VALUES (?, ?, ?)",
+                   (center_name, _adm_clean(location), _adm_clean(phone)))
     conn.commit()
     conn.close()
-    return RedirectResponse(url="/manage-centers", status_code=303)
+    return _adm_back("/manage-centers", f"Center added: {center_name}")
 
 
-@app.get("/delete-center/{center_id}")
-def delete_center(center_id: int, request: Request):
-    current_user = get_current_user(request)
-    if not user_has_access(current_user, "manage_centers"):
+@app.post("/update-center/{center_id}")
+def update_center(center_id: int, request: Request, location: str = Form(""), phone: str = Form("")):
+    if not user_has_access(get_current_user(request), "manage_centers"):
         return render_locked_page("Manage Centers")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE collecting_centers SET location = ?, phone = ? WHERE id = ?",
+                   (_adm_clean(location), _adm_clean(phone), center_id))
+    conn.commit()
+    conn.close()
+    return _adm_back("/manage-centers", "Saved.")
 
-    # Safe delete: patients.collecting_center/center store the center's
-    # NAME as plain text (not a foreign key to collecting_centers.id), so
-    # removing a center from this list only affects future selection - it
-    # cannot alter or break any existing patient record or previously
-    # generated report, since those already have the center name saved
-    # directly on them.
+
+@app.post("/delete-center/{center_id}")
+def delete_center(center_id: int, request: Request):
+    if not user_has_access(get_current_user(request), "manage_centers"):
+        return render_locked_page("Manage Centers")
+    # patients.collecting_center / center store the center NAME as text, so
+    # removing it only removes it from future dropdowns.
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM collecting_centers WHERE id = ?", (center_id,))
     conn.commit()
     conn.close()
+    return _adm_back("/manage-centers", "Center deleted.")
+
+
+@app.get("/delete-center/{center_id}")
+def delete_center_get(center_id: int):
     return RedirectResponse(url="/manage-centers", status_code=303)
 
 
@@ -6460,7 +9494,7 @@ def add_test_entry(request: Request, search: str = "", selected_patient_id: int 
     cursor = conn.cursor()
 
     if search:
-        search_term = f"%{search}%"
+        search_term = f"%{_norm_scan(search)}%"
         cursor.execute("""
             SELECT p.id, p.title, p.name, p.age_years, p.age_months, p.age_days, p.gender, p.phone
             FROM patients p
@@ -6625,6 +9659,177 @@ def patient_tests(patient_id: int = None, selected_patient_id: int = None):
 # -----------------------------
 # 4. MANAGE TEST CATEGORIES & TEMPLATES
 # -----------------------------
+@app.get("/manage-lookups", response_class=HTMLResponse)
+def manage_lookups(request: Request, msg: str = ""):
+    current_user = get_current_user(request)
+    if not user_has_access(current_user, "manage_tests"):
+        return render_locked_page("Manage Tests")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _lk_ensure_table(cursor)
+    _lk_sync(cursor)
+    conn.commit()
+
+    sections = ""
+    for kind, label in _LOOKUP_KINDS.items():
+        cursor.execute(
+            f"SELECT LOWER(TRIM({kind})), COUNT(*) FROM tests WHERE {kind} IS NOT NULL AND TRIM({kind}) != '' GROUP BY LOWER(TRIM({kind}))")
+        counts = {r[0]: r[1] for r in cursor.fetchall()}
+        cursor.execute("SELECT id, name, COALESCE(code, '') FROM test_lookups WHERE kind = ? ORDER BY sort_order, LOWER(name)", (kind,))
+        rows = cursor.fetchall()
+        body = ""
+        for r in rows:
+            rid, name, code = r[0], r[1], r[2]
+            n = counts.get(name.lower(), 0)
+            others = "".join(
+                f'<option value="{o[0]}">{html.escape(o[1])}</option>' for o in rows if o[0] != rid)
+            merge_form = (
+                f'<form method="post" action="/lookups/merge" class="lk-inline" onsubmit="return confirm(\'Move all {n} test(s) to the selected {html.escape(label.lower())} and remove this one?\')">'
+                f'<input type="hidden" name="id" value="{rid}"><select name="into_id" required><option value="">Merge into...</option>{others}</select>'
+                '<button class="lk-btn">Merge</button></form>') if others else ""
+            delete_form = (
+                f'<form method="post" action="/lookups/delete" class="lk-inline" onsubmit="return confirm(\'Delete this {html.escape(label.lower())}?\')">'
+                f'<input type="hidden" name="id" value="{rid}"><button class="lk-btn lk-del">Delete</button></form>') if n == 0 else ""
+            body += (
+                '<tr>'
+                f'<td><form method="post" action="/lookups/rename" class="lk-inline"><input type="hidden" name="id" value="{rid}">'
+                f'<input type="text" name="new_name" value="{html.escape(name, quote=True)}" required>'
+                f'<input type="text" name="code" value="{html.escape(code, quote=True)}" placeholder="Code" class="lk-code">'
+                '<button class="lk-btn lk-save">Save</button></form></td>'
+                f'<td class="lk-n">{n}</td><td>{merge_form}</td><td>{delete_form}</td></tr>')
+        if not body:
+            body = '<tr><td colspan="4" style="color:#64748b;">Nothing here yet.</td></tr>'
+        sections += (
+            f'<div class="lk-card"><h3>{html.escape(label)}s</h3>'
+            '<table class="lk-table"><thead><tr><th>Name &amp; code</th><th>Tests</th><th>Merge duplicate</th><th></th></tr></thead>'
+            f'<tbody>{body}</tbody></table>'
+            f'<form method="post" action="/lookups/add" class="lk-inline lk-add"><input type="hidden" name="kind" value="{kind}">'
+            f'<input type="text" name="name" placeholder="New {html.escape(label.lower())} name" required>'
+            '<input type="text" name="code" placeholder="Code (optional)" class="lk-code">'
+            '<button class="lk-btn lk-save">+ Add</button></form></div>')
+    conn.close()
+
+    banner = f'<div class="lk-msg">{html.escape(msg)}</div>' if msg else ""
+    return HTMLResponse(f"""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Departments and Specimens</title>
+<style>
+.lk-wrap {{ max-width: 1000px; }}
+.lk-msg {{ background:#e8f5e9; color:#166534; border:1px solid #bbf7d0; padding:8px 12px; border-radius:8px; margin-bottom:12px; font-weight:600; font-size:13px; }}
+.lk-note {{ color:#64748b; font-size:13px; margin:0 0 14px; }}
+.lk-grid {{ display:grid; grid-template-columns: minmax(0,1fr); gap:16px; }}
+.lk-card {{ background:#fff; border:1px solid #e3eaf6; border-radius:12px; padding:14px 16px; box-shadow:0 2px 10px rgba(13,71,161,.06); }}
+.lk-card h3 {{ margin:0 0 10px; color:#0d47a1; font-size:16px; }}
+.lk-table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+.lk-table th {{ text-align:left; background:#0d47a1; color:#fff; padding:7px 8px; font-size:12px; }}
+.lk-table td {{ padding:6px 8px; border-bottom:1px solid #eef2f8; vertical-align:middle; }}
+.lk-n {{ text-align:center; font-weight:700; color:#0d47a1; }}
+.lk-inline {{ display:flex; gap:6px; align-items:center; margin:0; }}
+.lk-inline input[type=text], .lk-inline select {{ height:32px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:7px; font-size:13px; box-sizing:border-box; min-width:0; }}
+.lk-inline input[name=new_name], .lk-inline input[name=name] {{ flex:1; }}
+.lk-code {{ width:80px; flex:none; }}
+.lk-btn {{ height:32px; padding:0 12px; border:1px solid #cbd5e1; background:#f1f5f9; color:#334155; border-radius:7px; font-weight:700; font-size:12px; cursor:pointer; }}
+.lk-save {{ background:#0d47a1; color:#fff; border-color:#0d47a1; }}
+.lk-del {{ background:#fff; color:#b91c1c; border-color:#fecaca; }}
+.lk-add {{ margin-top:12px; padding-top:12px; border-top:1px dashed #dbe4ef; }}
+</style></head><body>
+<div class="lk-wrap">
+<a href="/manage-tests" class="back-link">&larr; Back to Test Categories</a>
+<h2>Departments and Specimens</h2>
+{banner}
+<p class="lk-note">These lists feed the dropdowns on the Create / Edit Test Category forms. Rename or merge a duplicate here and every test using it is updated in one go.</p>
+<div class="lk-grid">{sections}</div>
+</div>
+</body></html>""")
+
+
+def _lk_back(msg: str):
+    return RedirectResponse(url="/manage-lookups?msg=" + quote(msg), status_code=303)
+
+
+def _lk_guard(request: Request):
+    return user_has_access(get_current_user(request), "manage_tests")
+
+
+@app.post("/lookups/add")
+def lookups_add(request: Request, kind: str = Form(...), name: str = Form(...), code: str = Form("")):
+    if not _lk_guard(request):
+        return render_locked_page("Manage Tests")
+    if kind not in _LOOKUP_KINDS:
+        return _lk_back("Unknown list.")
+    conn = get_db_connection(); cursor = conn.cursor()
+    _lk_ensure_table(cursor)
+    canon = _lk_canon(cursor, kind, name)
+    if canon and _lk_norm(code):
+        cursor.execute("UPDATE test_lookups SET code = ? WHERE kind = ? AND name = ? COLLATE NOCASE", (_lk_norm(code)[:12].upper(), kind, canon))
+    conn.commit(); conn.close()
+    return _lk_back(f"Saved: {canon}" if canon else "Name is required.")
+
+
+def _lk_move_tests(cursor, kind, old_name, new_name):
+    cursor.execute(f"UPDATE tests SET {kind} = ? WHERE LOWER(TRIM({kind})) = LOWER(?)", (new_name, _lk_norm(old_name)))
+
+
+@app.post("/lookups/rename")
+def lookups_rename(request: Request, id: int = Form(...), new_name: str = Form(...), code: str = Form("")):
+    if not _lk_guard(request):
+        return render_locked_page("Manage Tests")
+    conn = get_db_connection(); cursor = conn.cursor()
+    cursor.execute("SELECT kind, name FROM test_lookups WHERE id = ?", (id,))
+    row = cursor.fetchone()
+    new_name = _lk_norm(new_name)
+    if not row or not new_name:
+        conn.close(); return _lk_back("Nothing changed.")
+    kind, old = row[0], row[1]
+    cursor.execute("SELECT id, name FROM test_lookups WHERE kind = ? AND name = ? COLLATE NOCASE AND id <> ?", (kind, new_name, id))
+    clash = cursor.fetchone()
+    if clash:
+        # Renaming onto an existing entry = merging into it.
+        _lk_move_tests(cursor, kind, old, clash[1])
+        cursor.execute("DELETE FROM test_lookups WHERE id = ?", (id,))
+        msg = f"Merged '{old}' into '{clash[1]}'."
+    else:
+        cursor.execute("UPDATE test_lookups SET name = ?, code = ? WHERE id = ?", (new_name, _lk_norm(code)[:12].upper(), id))
+        if new_name != old:
+            _lk_move_tests(cursor, kind, old, new_name)
+        msg = f"Saved: {new_name}"
+    conn.commit(); conn.close()
+    return _lk_back(msg)
+
+
+@app.post("/lookups/merge")
+def lookups_merge(request: Request, id: int = Form(...), into_id: int = Form(...)):
+    if not _lk_guard(request):
+        return render_locked_page("Manage Tests")
+    conn = get_db_connection(); cursor = conn.cursor()
+    cursor.execute("SELECT kind, name FROM test_lookups WHERE id = ?", (id,))
+    a = cursor.fetchone()
+    cursor.execute("SELECT kind, name FROM test_lookups WHERE id = ?", (into_id,))
+    b = cursor.fetchone()
+    if not a or not b or a[0] != b[0] or id == into_id:
+        conn.close(); return _lk_back("Nothing changed.")
+    _lk_move_tests(cursor, a[0], a[1], b[1])
+    cursor.execute("DELETE FROM test_lookups WHERE id = ?", (id,))
+    conn.commit(); conn.close()
+    return _lk_back(f"Merged '{a[1]}' into '{b[1]}'.")
+
+
+@app.post("/lookups/delete")
+def lookups_delete(request: Request, id: int = Form(...)):
+    if not _lk_guard(request):
+        return render_locked_page("Manage Tests")
+    conn = get_db_connection(); cursor = conn.cursor()
+    cursor.execute("SELECT kind, name FROM test_lookups WHERE id = ?", (id,))
+    row = cursor.fetchone()
+    if row:
+        cursor.execute(f"SELECT COUNT(*) FROM tests WHERE LOWER(TRIM({row[0]})) = LOWER(?)", (_lk_norm(row[1]),))
+        if cursor.fetchone()[0] == 0:
+            cursor.execute("DELETE FROM test_lookups WHERE id = ?", (id,))
+            conn.commit(); conn.close()
+            return _lk_back(f"Deleted: {row[1]}")
+    conn.close()
+    return _lk_back("Cannot delete: it is still used by tests.")
+
+
 @app.get("/manage-tests", response_class=HTMLResponse)
 def manage_tests(request: Request, dept: str = ""):
     current_user = get_current_user(request)
@@ -6653,12 +9858,13 @@ def manage_tests(request: Request, dept: str = ""):
     except sqlite3.OperationalError:
         pass
 
+    _lk_ensure_table(cursor)
     # Fetch unique departments for filter tabs
     cursor.execute("SELECT DISTINCT department FROM tests WHERE department IS NOT NULL AND department != ''")
     depts = [row[0] for row in cursor.fetchall()]
 
     if dept:
-        cursor.execute("SELECT id, test_name, price, department, specimen, test_code FROM tests WHERE department = ?", (dept,))
+        cursor.execute("SELECT id, test_name, price, department, specimen, test_code FROM tests WHERE LOWER(department) = LOWER(?)", (dept,))
     else:
         cursor.execute("SELECT id, test_name, price, department, specimen, test_code FROM tests")
     
@@ -6711,43 +9917,53 @@ def manage_tests(request: Request, dept: str = ""):
         <title>Manage Test Categories</title>
         <style>
             body {{ font-family: 'Inter','Segoe UI',system-ui,sans-serif; background: #f4f7fb; padding: 24px; }}
-            .container {{ max-width: 1100px; margin: auto; background: #fff; padding: 24px 26px; border-radius: 14px; border: 1px solid #d8e0ec; box-shadow: 0 6px 22px rgba(13,71,161,.08); }}
-            h2 {{ color: #0d47a1; margin: 0 0 14px; font-size: 20px; font-weight: 700; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0d47a1; text-decoration: none; font-weight: 600; font-size: 13px; }}
+            .container {{ max-width: none; margin: 0; background: #fff; padding: 20px 22px; border-radius: 12px; border: 1px solid #e3eaf6; box-shadow: 0 2px 10px rgba(13,71,161,.06); }}
+            h2 {{ color: #0d47a1; margin: 0 0 12px; font-size: 18px; font-weight: 700; }}
+            .back-link {{ display: inline-block; margin-bottom: 12px; color: #0d47a1; text-decoration: none; font-weight: 600; font-size: 13px; }}
 
-            /* Test category cards (theme matched, compact) */
-            .tc {{ background:#fff; border:1px solid #d8e0ec; border-radius:12px; padding:12px 16px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap; transition: box-shadow .15s, border-color .15s; }}
-            .tc:hover {{ border-color:#9db8e8; box-shadow:0 4px 14px rgba(13,71,161,.10); }}
-            .tc-main {{ min-width:0; flex:1 1 360px; }}
-            .tc-title {{ margin:0 0 5px; font-size:14.5px; font-weight:600; color:#0d47a1; display:flex; align-items:center; gap:8px; }}
-            .tc-code {{ background:#e8f0fe; color:#0d47a1; border:1px solid #c7d9f8; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; letter-spacing:.3px; }}
-            .tc-meta {{ display:flex; flex-wrap:wrap; gap:4px 16px; font-size:12px; color:#5a6b82; font-weight:500; }}
-            .tc-meta i {{ color:#0d47a1; opacity:.65; margin-right:5px; font-size:11px; }}
-            .tc-actions {{ display:flex; gap:6px; flex-wrap:wrap; }}
-            .tc-btn {{ display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:8px; font-size:12px; font-weight:600; text-decoration:none; border:1px solid transparent; cursor:pointer; font-family:inherit; line-height:1.2; }}
-            .tc-edit {{ background:#fff7e6; color:#b45309; border-color:#fcd9a0; }}
-            .tc-edit:hover {{ background:#ffedcc; }}
-            .tc-params {{ background:#0d47a1; color:#fff; }}
-            .tc-params:hover {{ background:#08306b; }}
-            .tc-del {{ background:#fff; color:#b91c1c; border-color:#f3b4b4; }}
-            .tc-del:hover {{ background:#fee2e2; }}
-            .dept-chip {{ padding:5px 13px; background:#eef2f8; color:#334155; border-radius:20px; text-decoration:none; font-size:12px; font-weight:600; border:1px solid #d8e0ec; }}
-            .dept-chip:hover {{ background:#e1e9f6; }}
-            .dept-chip.active {{ background:#0d47a1; color:#fff; border-color:#0d47a1; }}
-            .top-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }}
-            .template-btn {{ background: #27ae60; color: white; padding: 10px 16px; border-radius: 6px; text-decoration: none; font-weight: bold; font-size: 13px; }}
-            .add-test-box {{ background: #f1f6fd; border: 1px solid #d8e6fa; padding: 18px; border-radius: 12px; margin-bottom: 25px; display: flex; flex-direction: column; gap: 10px; }}
-            .search-bar {{ margin-bottom: 20px; }}
-            .search-bar input {{ width: 100%; padding: 10px 14px; border: 1px solid #d8e0ec; border-radius: 10px; font-size: 13.5px; box-sizing: border-box; background:#f8fafc; }}
+            /* Test category rows */
+            .tc {{ background: #fff; border: 1px solid #e3eaf6; border-radius: 10px; padding: 10px 14px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; transition: background .12s, border-color .12s; }}
+            .tc:hover {{ border-color: #9db8e8; background: #f8fbff; }}
+            .tc-main {{ min-width: 0; flex: 1 1 360px; }}
+            .tc-title {{ margin: 0 0 4px; font-size: 14px; font-weight: 700; color: #0d47a1; display: flex; align-items: center; gap: 8px; }}
+            .tc-code {{ background: #e8f0fe; color: #0d47a1; border: 1px solid #c7d9f8; padding: 1px 8px; border-radius: 5px; font-size: 11px; font-weight: 700; letter-spacing: .3px; }}
+            .tc-meta {{ display: flex; flex-wrap: wrap; gap: 3px 16px; font-size: 12px; color: #5a6b82; font-weight: 500; }}
+            .tc-meta i {{ color: #0d47a1; opacity: .65; margin-right: 5px; font-size: 11px; }}
+            .tc-actions {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+            .tc-btn {{ display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 6px; font-size: 12px; font-weight: 700; text-decoration: none; border: 1px solid transparent; cursor: pointer; font-family: inherit; }}
+            .tc-edit {{ background: #fff7e6; color: #b45309; border-color: #fcd9a0; }}
+            .tc-edit:hover {{ background: #ffedcc; }}
+            .tc-params {{ background: #0d47a1; color: #fff; }}
+            .tc-params:hover {{ background: #08306b; }}
+            .tc-del {{ background: #fff; color: #b91c1c; border-color: #f3b4b4; }}
+            .tc-del:hover {{ background: #fee2e2; }}
+            .dept-chip {{ padding: 5px 12px; background: #eef2f8; color: #334155; border-radius: 6px; text-decoration: none; font-size: 12px; font-weight: 600; border: 1px solid #d8e0ec; }}
+            .dept-chip:hover {{ background: #e1e9f6; }}
+            .dept-chip.active {{ background: #0d47a1; color: #fff; border-color: #0d47a1; }}
+            .top-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px; }}
+            .template-btn {{ background: #27ae60; color: #fff; padding: 8px 14px; border-radius: 6px; text-decoration: none; font-weight: 700; font-size: 13px; }}
+            .dept-filters {{ display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }}
+            .search-bar {{ margin-bottom: 14px; }}
+            .search-bar input {{ width: 100%; height: 38px; padding: 0 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13.5px; box-sizing: border-box; background: #fff; }}
+
+            /* Create form */
+            .add-test-box {{ background: #f5f8fd; border: 1px solid #e3eaf6; padding: 16px; border-radius: 10px; margin-bottom: 18px; display: flex; flex-direction: column; gap: 10px; }}
+            .add-test-box h3 {{ font-size: 15px !important; margin: 0 0 2px !important; }}
             .row-inputs {{ display: flex; gap: 10px; flex-wrap: wrap; }}
-            .row-inputs input, .row-inputs select {{ flex: 1; min-width: 150px; padding: 10px; border: 1px solid #ccc; border-radius: 6px; }}
-            textarea {{ width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; resize: vertical; min-height: 80px; font-family: Arial, sans-serif; }}
-            .dept-filters {{ display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }}
-            
-            /* Editor Toolbar Styles */
-            .editor-toolbar {{ display: flex; gap: 5px; background: #dfe6e9; padding: 6px; border-radius: 6px 6px 0 0; border: 1px solid #ccc; border-bottom: none; flex-wrap: wrap; }}
-            .editor-toolbar button {{ background: #fff; border: 1px solid #b2bec3; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px; color: #2d3436; }}
-            .editor-toolbar button:hover {{ background: #0f4c81; color: white; border-color: #0f4c81; }}
+            .container .row-inputs input, .container .row-inputs select {{ flex: 1; min-width: 130px; height: 36px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; font-size: 13.5px; font-family: inherit; }}
+            .container .add-test-box input:focus, .container .add-test-box select:focus, .container .add-test-box textarea:focus, .search-bar input:focus {{ border-color: #0d47a1; outline: none; box-shadow: 0 0 0 2px rgba(13,71,161,.15); }}
+            .container textarea {{ width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 0 0 6px 6px; box-sizing: border-box; resize: vertical; min-height: 72px; font-family: inherit; font-size: 13.5px; background: #fff; }}
+            .add-test-box > button[type=submit] {{ height: 38px; padding: 0 20px !important; align-self: flex-start; border-radius: 6px !important; font-size: 13px !important; }}
+            .notes-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }}
+            .notes-head label {{ margin: 0 !important; font-size: 12.5px !important; }}
+            .tx-link {{ display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; color: #0d47a1; background: #eaf2ff; border: 1px solid #bfdbfe; text-decoration: none; white-space: nowrap; }}
+            .tx-link:hover {{ background: #dbeafe; }}
+
+            /* Notes toolbar */
+            .editor-toolbar {{ display: flex; gap: 5px; background: #eef3fb; padding: 6px; border-radius: 6px 6px 0 0; border: 1px solid #cbd5e1; border-bottom: none; flex-wrap: wrap; }}
+            .editor-toolbar button {{ background: #fff; border: 1px solid #b9c6da; height: 28px; padding: 0 10px; border-radius: 5px; cursor: pointer; font-weight: 700; font-size: 12px; color: #1e293b; }}
+            .editor-toolbar button:hover {{ background: #0d47a1; color: #fff; border-color: #0d47a1; }}
+            @media (max-width: 640px) {{ body {{ padding: 8px; }} .container {{ padding: 14px; }} }}
         </style>
         <script>
             function searchTests() {{
@@ -6800,7 +10016,7 @@ def manage_tests(request: Request, dept: str = ""):
                 <a href="/dashboard" class="back-link" style="margin-bottom:0;">← Back to Dashboard</a>
             </div>
             
-            <h2 style="margin-top:15px;">Test Categories List</h2>
+            <h2 style="margin-top:15px;">Test Categories List <a href="/manage-lookups" class="tx-link" style="float:right; font-size:12px;"><i class="fa-solid fa-list-check"></i> Manage Departments &amp; Specimens</a></h2>
 
             <div class="dept-filters">
                 {dept_tabs}
@@ -6817,9 +10033,9 @@ def manage_tests(request: Request, dept: str = ""):
                     <input type="text" name="test_name" placeholder="Test Category Name (Required)" required style="flex: 2;">
                     <input type="number" step="0.01" name="price" placeholder="Price (Rs)" style="flex: 1;">
                 </div>
-                <div class="row-inputs">
-                    <input type="text" name="department" placeholder="Department (e.g. Biochemistry)">
-                    <input type="text" name="specimen" placeholder="Specimen (e.g. Blood, Urine)">
+                <div class="row-inputs" style="align-items:flex-start;">
+                    {_lk_select_html(cursor, "department", "", "department")}
+                    {_lk_select_html(cursor, "specimen", "", "specimen")}
                 </div>
                 <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;font-size:13px;font-weight:700;color:#0f4c81;">
                     <input type="checkbox" name="show_fia_graph" value="1" style="width:18px;height:18px;">
@@ -6828,7 +10044,7 @@ def manage_tests(request: Request, dept: str = ""):
 
                 <!-- Notes / Description Section with Formatting Toolbar -->
                 <div>
-                    <label style="font-weight:bold; font-size:13px; color:#0f4c81; display:block; margin-bottom:5px;">Test Notes / Description (Will print at the bottom of the report):</label>
+                    <div class="notes-head"><label style="font-weight:bold; font-size:13px; color:#0f4c81;">Test Notes / Description (Will print at the bottom of the report):</label><a href="https://text-html.com/" target="_blank" rel="noopener noreferrer" class="tx-link" title="Open the text-to-HTML converter in a new tab"><i class="fa-solid fa-up-right-from-square"></i> Text to HTML converter</a></div>
                     <div class="editor-toolbar">
                         <button type="button" onclick="insertTag('<b>', '</b>')"><b>B</b></button>
                         <button type="button" onclick="insertTag('<i>', '</i>')"><i>I</i></button>
@@ -6944,6 +10160,7 @@ def seed_standard_tests_and_parameters():
                     ("LDL Cholesterol", "mg/dL", "< 100", "numeric", "", True, "friedewald_ldl"),
                     ("VLDL Cholesterol", "mg/dL", "2 - 30", "numeric", "", True, "vldl"),
                     ("Total Cholesterol / HDL Ratio", "ratio", "", "numeric", "", True, "chol_hdl_ratio"),
+                    ("Triglycerides / HDL Ratio", "ratio", "< 2.0", "numeric", "", True, "tg_hdl_ratio"),
                 ],
             },
             {
@@ -7013,7 +10230,7 @@ def seed_standard_tests_and_parameters():
                 cursor.execute("""
                     INSERT INTO tests (test_name, price, department, specimen, test_code)
                     VALUES (?, ?, ?, ?, ?)
-                """, (item["name"], item["price"], item["dept"], item["specimen"], item["code"]))
+                """, (item["name"], item["price"], _lk_canon(cursor, "department", item["dept"]), _lk_canon(cursor, "specimen", item["specimen"]), item["code"]))
                 test_id = cursor.lastrowid
 
             for idx, (p_name, unit, ref, inp_type, def_res, calculated, calc_key) in enumerate(item["params"], 1):
@@ -7070,9 +10287,26 @@ def _numeric_result(results, *names):
 
 def calculate_parameter_result(calculation_key, results, patient_age_years=None, patient_gender=None):
     """Central calculation engine. Returns (value, note); never invents a value."""
-    tc = _numeric_result(results, "Total Cholesterol")
-    tg = _numeric_result(results, "Triglycerides")
-    hdl = _numeric_result(results, "HDL Cholesterol", "HDL")
+    tc = _numeric_result(results, "Total Cholesterol", "Cholesterol Total", "Cholesterol", "Serum Cholesterol", "T. Cholesterol", "TC")
+    tg = _numeric_result(results, "Triglycerides", "Triglyceride", "Serum Triglycerides", "Serum Triglyceride", "TG", "TGL", "Triacylglycerol")
+    hdl = _numeric_result(results, "HDL Cholesterol", "HDL", "HDL-C", "HDL Cholesterol (Direct)", "Cholesterol HDL")
+    if tc is None or tg is None or hdl is None:
+        # Fallback: tolerant fuzzy match on the lab's own parameter names.
+        for _k, _v in results.items():
+            _raw = str(_k).lower()
+            _n = re.sub(r"[^a-z0-9]+", "", _raw)
+            if "ratio" in _raw or "/" in _raw or "ldl" in _n or "calc" in _n:
+                continue
+            try:
+                _num = float(str(_v).replace(",", "").strip())
+            except (TypeError, ValueError):
+                continue
+            if tg is None and ("triglycerid" in _n or _n in ("tg", "tgl")):
+                tg = _num
+            elif hdl is None and "hdl" in _n:
+                hdl = _num
+            elif tc is None and "cholesterol" in _n and "hdl" not in _n:
+                tc = _num
 
     if calculation_key == "vldl":
         if tg is None or tg < 0:
@@ -7095,6 +10329,11 @@ def calculate_parameter_result(calculation_key, results, patient_age_years=None,
         if tc is None or hdl is None or tc < 0 or hdl <= 0:
             return None, "Waiting for valid Total Cholesterol and HDL"
         return round(tc / hdl, 2), "Total Cholesterol / HDL"
+
+    if calculation_key == "tg_hdl_ratio":
+        if tg is None or hdl is None or tg < 0 or hdl <= 0:
+            return None, "Waiting for valid Triglycerides and HDL"
+        return round(tg / hdl, 2), "Triglycerides / HDL"
 
     if calculation_key == "ckd_epi_2021":
         scr = _numeric_result(results, "Serum Creatinine", "Creatinine")
@@ -7135,6 +10374,10 @@ def _patient_age_years_from_row(row):
 
 def calculate_and_save_derived_results(cursor, patient_id, test_id):
     """Calculate all derived parameters after manual results are saved."""
+    # Operator switched "Auto calculate" off for this test: leave every
+    # derived value exactly as typed (no recalculation, no deletion).
+    if get_auto_calc_off(cursor, patient_id, test_id):
+        return []
     cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
     patient = cursor.fetchone()
     if not patient:
@@ -7185,6 +10428,127 @@ def calculate_and_save_derived_results(cursor, patient_id, test_id):
         saved.append((param_name, value, note))
 
     return saved
+
+
+
+# -----------------------------------------------------------------------------
+# Per-test "Auto calculate" tick (added)
+# Auto-calculation stays ON by default. Unticking it (small checkbox on the
+# result-entry page) stores auto_calc_off=1 for that patient+test: derived
+# parameters (LDL/VLDL/ratio/eGFR) are then typed manually and are NOT
+# recalculated, overwritten or deleted - e.g. when Triglycerides >= 400 and the
+# Friedewald LDL cannot be calculated.
+# -----------------------------------------------------------------------------
+_AUTO_CALC_COL_READY = False
+
+
+def _ensure_auto_calc_column(cursor) -> bool:
+    global _AUTO_CALC_COL_READY
+    if _AUTO_CALC_COL_READY:
+        return True
+    try:
+        cursor.execute("PRAGMA table_info(patient_assigned_tests)")
+        cols = {row[1] for row in cursor.fetchall()}
+        if "auto_calc_off" not in cols:
+            try:
+                cursor.execute("ALTER TABLE patient_assigned_tests ADD COLUMN auto_calc_off INTEGER DEFAULT 0")
+            except Exception:
+                pass  # another request may have added it at the same moment
+            cursor.execute("PRAGMA table_info(patient_assigned_tests)")
+            cols = {row[1] for row in cursor.fetchall()}
+        _AUTO_CALC_COL_READY = "auto_calc_off" in cols
+    except Exception:
+        return False
+    return _AUTO_CALC_COL_READY
+
+
+def get_auto_calc_off(cursor, patient_id, test_id) -> bool:
+    """True when the operator switched auto-calculation OFF for this test."""
+    try:
+        if not _ensure_auto_calc_column(cursor):
+            return False
+        cursor.execute(
+            "SELECT MAX(COALESCE(auto_calc_off, 0)) FROM patient_assigned_tests "
+            "WHERE patient_id = ? AND test_id = ?", (patient_id, test_id))
+        row = cursor.fetchone()
+        return bool(row and row[0] and int(row[0]) == 1)
+    except Exception:
+        return False
+
+
+def set_auto_calc_off(cursor, patient_id, test_id, off: bool) -> None:
+    try:
+        if not _ensure_auto_calc_column(cursor):
+            return
+        cursor.execute(
+            "UPDATE patient_assigned_tests SET auto_calc_off = ? WHERE patient_id = ? AND test_id = ?",
+            (1 if off else 0, patient_id, test_id))
+    except Exception:
+        pass
+
+
+def save_manual_calculated_values(cursor, patient_id, test_id, form_data) -> None:
+    """Auto-calc is OFF: store exactly what the operator typed into the
+    calculated parameter boxes (blank clears the value)."""
+    cursor.execute(
+        "SELECT id FROM test_parameters WHERE test_id = ? AND COALESCE(is_calculated, 0) = 1", (test_id,))
+    for prow in cursor.fetchall():
+        pid = prow[0]
+        key = f"param_{test_id}_{pid}"
+        if key not in form_data:
+            continue
+        val = str(form_data.get(key) or "").strip()
+        if val == "":
+            cursor.execute(
+                "DELETE FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? AND parameter_id = ?",
+                (patient_id, test_id, pid))
+        else:
+            cursor.execute("""
+                INSERT INTO patient_parameter_results (patient_id, test_id, parameter_id, result_value)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(patient_id, test_id, parameter_id)
+                DO UPDATE SET result_value = excluded.result_value
+            """, (patient_id, test_id, pid, val))
+
+
+_AUTO_CALC_JS = (
+    "<script>if(!window.autoCalcToggle){window.autoCalcToggle=function(cb){"
+    "var f=cb.form||document,auto=cb.checked,els=f.querySelectorAll('input[data-calc=\"1\"]'),i;"
+    "for(i=0;i<els.length;i++){var e=els[i];e.readOnly=auto;"
+    "if(auto){e.style.background='#eff6ff';e.style.color='#1d4ed8';e.style.fontWeight='700';e.style.borderColor='#93c5fd';e.placeholder='Auto calculated';}"
+    "else{e.style.background='#fff';e.style.color='#0f172a';e.style.fontWeight='400';e.style.borderColor='#cbd5e1';e.placeholder='Enter result...';}}"
+    "var b=f.querySelectorAll('.calc-badge');for(i=0;i<b.length;i++){b[i].style.display=auto?'inline':'none';}};}</script>"
+)
+
+
+def _auto_calc_toggle_html(cursor, patient_id, test_id, off=None, locked=False) -> str:
+    """Small, unobtrusive 'Auto calculate' tick. Empty string for tests that
+    have no calculated parameters. Ticked = auto ON (the default)."""
+    try:
+        cursor.execute(
+            "SELECT COUNT(*) FROM test_parameters WHERE test_id = ? AND COALESCE(is_calculated, 0) = 1",
+            (test_id,))
+        r = cursor.fetchone()
+        if not (r and int(r[0] or 0) > 0):
+            return ""
+    except Exception:
+        return ""
+    if off is None:
+        off = get_auto_calc_off(cursor, patient_id, test_id)
+    checked = "" if off else " checked"
+    disabled = " disabled" if locked else ""
+    present = "" if locked else f'<input type="hidden" name="auto_calc_present_{test_id}" value="1">'
+    return (
+        '<div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;margin:0 0 6px 0;">'
+        f'{present}'
+        f'<label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:#64748b;cursor:{"not-allowed" if locked else "pointer"};" '
+        'title="Untick to type the calculated values (LDL, VLDL, ratio...) yourself, e.g. when Triglycerides are 400 or more.">'
+        f'<input type="checkbox" name="auto_calc_{test_id}" value="1"{checked}{disabled} '
+        'onchange="autoCalcToggle(this)" style="width:13px;height:13px;margin:0;">'
+        'Auto calculate'
+        '<span style="color:#94a3b8;">(untick for manual LDL, e.g. TG &ge; 400)</span></label></div>'
+        + _AUTO_CALC_JS
+    )
 
 
 # -----------------------------
@@ -7480,6 +10844,7 @@ def delete_test(test_id: int):
             ("DELETE FROM report_results WHERE report_id IN (SELECT id FROM reports WHERE test_id = ?)", (test_id,)),
             ("DELETE FROM reports WHERE test_id = ?", (test_id,)),
             ("DELETE FROM results WHERE test_id = ?", (test_id,)),
+            ("DELETE FROM outsource_orders WHERE test_id = ?", (test_id,)),
             ("DELETE FROM patient_assigned_tests WHERE test_id = ?", (test_id,)),
             ("DELETE FROM test_parameters WHERE test_id = ?", (test_id,)),
             ("DELETE FROM tests WHERE id = ?", (test_id,))
@@ -7649,6 +11014,7 @@ def add_main_test(
     price: float = Form(0.0), 
     department: str = Form(""), 
     specimen: str = Form(""), 
+    department_new: str = Form(""), specimen_new: str = Form(""),
     notes: str = Form(""),
     show_fia_graph: Optional[str] = Form(None),
     align_inv: str = Form("left"),
@@ -7694,7 +11060,7 @@ def add_main_test(
         cursor.execute("""
             INSERT INTO tests (test_code, test_name, price, department, specimen, notes, col_alignments, show_fia_graph) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (test_code.upper(), test_name.upper(), price, department, specimen, notes, alignments, 1 if show_fia_graph else 0))
+        """, (test_code.upper(), test_name.upper(), price, _lk_resolve(cursor, "department", department, department_new), _lk_resolve(cursor, "specimen", specimen, specimen_new), notes, alignments, 1 if show_fia_graph else 0))
         conn.commit()
     except sqlite3.IntegrityError:
         pass
@@ -7750,16 +11116,23 @@ def edit_test_category_page(test_id: int):
     <head>
         <title>Edit Test Category</title>
         <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 40px; }}
-            .container {{ max-width: 700px; margin: auto; background: white; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }}
-            h2 {{ color: #0f4c81; margin-top: 0; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; }}
-            .form-group {{ margin-bottom: 15px; }}
-            label {{ display: block; margin-bottom: 5px; color: #555; font-weight: bold; }}
-            input, textarea, select {{ width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }}
-            textarea {{ min-height: 100px; resize: vertical; }}
-            .row {{ display: flex; gap: 10px; margin-bottom: 15px; }}
-            .row > div {{ flex: 1; }}
+            body {{ font-family: 'Inter','Segoe UI',system-ui,sans-serif; background: #f4f7fb; padding: 24px; }}
+            .container {{ max-width: 860px; margin: 0 auto; background: #fff; padding: 22px; border-radius: 12px; border: 1px solid #e3eaf6; box-shadow: 0 2px 10px rgba(13,71,161,.06); }}
+            h2 {{ color: #0d47a1; margin: 0 0 14px; font-size: 18px; font-weight: 700; }}
+            .back-link {{ display: inline-block; margin-bottom: 12px; color: #0d47a1; text-decoration: none; font-weight: 600; font-size: 13px; }}
+            .form-group {{ margin-bottom: 12px; }}
+            .container label {{ display: block; margin-bottom: 4px; color: #475569; font-weight: 700; font-size: 12px; }}
+            .container input, .container textarea, .container select {{ width: 100%; height: 36px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; font-size: 13.5px; font-family: inherit; background: #fff; }}
+            .container input[type=checkbox] {{ width: auto; height: auto; }}
+            .container textarea {{ height: auto; padding: 8px 10px; min-height: 90px; resize: vertical; }}
+            .container input:focus, .container textarea:focus, .container select:focus {{ border-color: #0d47a1; outline: none; box-shadow: 0 0 0 2px rgba(13,71,161,.15); }}
+            .row {{ display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }}
+            .row > div {{ flex: 1; min-width: 140px; }}
+            .container button[type=submit] {{ height: 38px; padding: 0 20px !important; border-radius: 6px !important; font-size: 13px !important; }}
+            .notes-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }}
+            .notes-head label {{ margin: 0 !important; }}
+            .tx-link {{ display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; color: #0d47a1; background: #eaf2ff; border: 1px solid #bfdbfe; text-decoration: none; white-space: nowrap; }}
+            .tx-link:hover {{ background: #dbeafe; }}
         </style>
     </head>
     <body>
@@ -7785,15 +11158,15 @@ def edit_test_category_page(test_id: int):
                     </div>
                     <div>
                         <label>Department:</label>
-                        <input type="text" name="department" value="{department_value}">
+                        {_lk_select_html(cursor, "department", department_value, "department")}
                     </div>
                     <div>
                         <label>Specimen:</label>
-                        <input type="text" name="specimen" value="{specimen_value}">
+                        {_lk_select_html(cursor, "specimen", specimen_value, "specimen")}
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>Notes / Details (Appears below print results):</label>
+                    <div class="notes-head"><label>Notes / Details (Appears below print results):</label><a href="https://text-html.com/" target="_blank" rel="noopener noreferrer" class="tx-link" title="Open the text-to-HTML converter in a new tab"><i class="fa-solid fa-up-right-from-square"></i> Text to HTML converter</a></div>
                     <textarea name="notes">{notes_value}</textarea>
                 </div>
                 <div class="form-group" style="padding:10px 12px;border:1px solid #dbeafe;background:#f8fbff;border-radius:7px;">
@@ -7850,6 +11223,7 @@ def update_test_category(
     test_code: str = Form(""),
     test_name: str = Form(...), price: float = Form(0.0), 
     department: str = Form(""), specimen: str = Form(""), notes: str = Form(""),
+    department_new: str = Form(""), specimen_new: str = Form(""),
     show_fia_graph: Optional[str] = Form(None),
     align_inv: str = Form("left"), align_res: str = Form("center"),
     align_flag: str = Form("center"), align_unit: str = Form("left"), align_ref: str = Form("left"),
@@ -7881,7 +11255,7 @@ def update_test_category(
             UPDATE tests 
             SET test_code = ?, test_name = ?, price = ?, department = ?, specimen = ?, notes = ?, col_alignments = ?, show_fia_graph = ?
             WHERE id = ?
-        """, (test_code.upper(), test_name.upper(), price, department, specimen, notes, alignments, 1 if show_fia_graph else 0, test_id))
+        """, (test_code.upper(), test_name.upper(), price, _lk_resolve(cursor, "department", department, department_new), _lk_resolve(cursor, "specimen", specimen, specimen_new), notes, alignments, 1 if show_fia_graph else 0, test_id))
         conn.commit()
     except sqlite3.IntegrityError:
         # test_name is UNIQUE - another category already has this exact
@@ -8271,6 +11645,151 @@ def enter_results_compat(patient_id: Optional[int] = None, test_id: Optional[int
 
 
 # -------------------------------------------------------------
+# PATIENT PREVIOUS VISIT HISTORY (READ ONLY)
+# -------------------------------------------------------------
+@app.get("/patient-history/{patient_id}", response_class=HTMLResponse)
+def patient_previous_history(patient_id: int):
+    """Show prior visit/result history for the selected patient without editing data."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
+        current = cursor.fetchone()
+        if not current:
+            return HTMLResponse("<h3>Patient not found.</h3>", status_code=404)
+        patient = dict(current)
+        phone = str(patient.get("phone") or "").strip()
+        name = str(patient.get("name") or "").strip()
+        gender = str(patient.get("gender") or "").strip()
+
+        if phone:
+            _hk = _phone_key(phone)
+            if len(_hk) >= 9:
+                cursor.execute("""
+                    SELECT id, title, name, created_at
+                    FROM patients
+                    WHERE id <> ? AND COALESCE(is_cancelled, 0) = 0 AND """ + _PHONE_SQL.format(c="phone") + """ LIKE ?
+                    ORDER BY id DESC LIMIT 100
+                """, (patient_id, "%" + _hk))
+            else:
+                cursor.execute("""
+                    SELECT id, title, name, created_at
+                    FROM patients
+                    WHERE id <> ? AND COALESCE(is_cancelled, 0) = 0 AND phone = ?
+                    ORDER BY id DESC LIMIT 100
+                """, (patient_id, phone))
+        elif name:
+            cursor.execute("""
+                SELECT id, title, name, created_at
+                FROM patients
+                WHERE id <> ? AND COALESCE(is_cancelled, 0) = 0
+                  AND LOWER(TRIM(COALESCE(name, ''))) = LOWER(TRIM(?))
+                  AND LOWER(TRIM(COALESCE(gender, ''))) = LOWER(TRIM(?))
+                ORDER BY id DESC LIMIT 100
+            """, (patient_id, name, gender))
+        else:
+            cursor.execute("SELECT id, title, name, created_at FROM patients WHERE id = -1")
+        visits = cursor.fetchall()
+
+        # Batch-load tests and parameter results for all visits (2 queries instead of one per test).
+        vids = [int(v["id"]) for v in visits]
+        tests_by_visit, params_by_key = {}, {}
+        if vids:
+            ph = ",".join("?" * len(vids))
+            cursor.execute(f"""
+                SELECT pat.patient_id, pat.test_id, pat.result, COALESCE(NULLIF(t.test_code, ''), t.test_name, 'Test') AS test_code,
+                       COALESCE(t.test_name, 'Unknown Test') AS test_name
+                FROM patient_assigned_tests pat
+                LEFT JOIN tests t ON t.id = pat.test_id
+                WHERE pat.patient_id IN ({ph}) ORDER BY pat.id
+            """, vids)
+            for r in cursor.fetchall():
+                tests_by_visit.setdefault(int(r["patient_id"]), []).append(r)
+            cursor.execute(f"""
+                SELECT ppr.patient_id, ppr.test_id, COALESCE(tp.param_name, 'Parameter') AS parameter_name,
+                       ppr.result_value, COALESCE(tp.unit, '') AS unit
+                FROM patient_parameter_results ppr
+                LEFT JOIN test_parameters tp ON tp.id = ppr.parameter_id
+                WHERE ppr.patient_id IN ({ph})
+                  AND ppr.result_value IS NOT NULL AND TRIM(ppr.result_value) <> ''
+                ORDER BY ppr.id
+            """, vids)
+            for r in cursor.fetchall():
+                params_by_key.setdefault((int(r["patient_id"]), int(r["test_id"] or 0)), []).append(r)
+
+        esc = lambda v: html.escape(str(v if v is not None else ""))
+        visit_blocks = []
+        for idx, visit in enumerate(visits):
+            vid = int(visit["id"])
+            body_rows = ""
+            n_tests = 0
+            for test in tests_by_visit.get(vid, []):
+                n_tests += 1
+                tid = int(test["test_id"] or 0)
+                body_rows += ('<tr class="ph-test"><td colspan="3"><b>' + esc(test["test_code"] or "Test") + '</b>'
+                              '<span>' + esc(test["test_name"]) + '</span></td></tr>')
+                vals = params_by_key.get((vid, tid), [])
+                if vals:
+                    for v in vals:
+                        body_rows += ('<tr><td>' + esc(v["parameter_name"] or "Parameter") + '</td><td class="ph-val">' +
+                                      esc(v["result_value"]) + '</td><td class="ph-unit">' + esc(v["unit"]) + '</td></tr>')
+                elif test["result"] and str(test["result"]).strip():
+                    body_rows += '<tr><td>Main Result</td><td class="ph-val">' + esc(test["result"]) + '</td><td class="ph-unit"></td></tr>'
+                else:
+                    body_rows += '<tr><td colspan="3" class="ph-none">No saved result values for this test.</td></tr>'
+            table = ('<table class="ph-table"><thead><tr><th>Parameter</th><th>Previous Result</th><th>Unit</th></tr></thead><tbody>' +
+                     body_rows + '</tbody></table>') if body_rows else '<p class="ph-none" style="padding:10px 14px;margin:0;">No tests were recorded for this visit.</p>'
+            visit_blocks.append(
+                '<details class="ph-visit"' + (' open' if idx == 0 else '') + '><summary><b>' + esc(visit["created_at"] or "Date not recorded") +
+                '</b><span class="ph-pill">' + str(n_tests) + ' test' + ('' if n_tests == 1 else 's') + '</span><span class="ph-ref">Visit #' + str(vid) + '</span></summary>' +
+                table + '</details>')
+        safe_name = html.escape(((patient.get("title") or "") + " " + name).strip())
+        if not phone and not name:
+            identity_note = "No phone number or patient name is available to match earlier visits."
+        elif not visits:
+            identity_note = "No earlier visits were found using the available patient matching details."
+        else:
+            identity_note = f"Showing {len(visits)} earlier visit(s)."
+        css = """
+.ph { max-width: 1000px; color: var(--text,#1e293b); }
+.ph-card { background: var(--card,#fff); border:1px solid var(--border,#e3eaf6); border-radius:12px; box-shadow:0 2px 10px rgba(13,71,161,.06); }
+.ph-who { padding:12px 16px; margin-bottom:12px; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:center; }
+.ph-who strong { font-size:16px; color: var(--primary,#0d47a1); }
+.ph-who span { font-size:13px; color: var(--muted,#64748b); }
+.ph-visit { background: var(--card,#fff); border:1px solid var(--border,#e3eaf6); border-radius:12px; margin-bottom:10px; overflow:hidden; box-shadow:0 2px 8px rgba(13,71,161,.05); }
+.ph-visit summary { cursor:pointer; padding:10px 14px; display:flex; align-items:center; gap:10px; list-style:none; font-size:14px; background: var(--primary-soft,rgba(13,71,161,.06)); color: var(--primary,#0d47a1); }
+.ph-visit summary::-webkit-details-marker { display:none; }
+.ph-visit summary::before { content:"\\25B8"; font-size:12px; transition:transform .15s; }
+.ph-visit[open] summary::before { transform:rotate(90deg); }
+.ph-pill { background: var(--primary,#0d47a1); color:#fff; border-radius:999px; padding:1px 9px; font-size:11px; font-weight:700; }
+.ph-ref { margin-left:auto; font-size:12px; color: var(--muted,#64748b); font-weight:600; }
+.ph-table { width:100%; border-collapse:collapse; font-size:13px; }
+.ph-table th { text-align:left; padding:6px 14px; font-size:11.5px; text-transform:uppercase; letter-spacing:.3px; color: var(--muted,#64748b); border-bottom:1px solid var(--border,#e3eaf6); }
+.ph-table td { padding:5px 14px; border-bottom:1px solid var(--border,#eef2f8); color: var(--text,#1e293b); }
+.ph-table tr.ph-test td { background: var(--primary-soft,rgba(13,71,161,.04)); padding:6px 14px; }
+.ph-table tr.ph-test b { color: var(--primary,#0d47a1); }
+.ph-table tr.ph-test span { margin-left:8px; color: var(--muted,#64748b); font-size:12px; }
+.ph-val { font-weight:800; }
+.ph-unit { color: var(--muted,#64748b); }
+.ph-none { color: var(--muted,#94a3b8); font-style:italic; }
+.ph-back { display:inline-block; margin-top:6px; color: var(--primary,#0d47a1); font-weight:700; text-decoration:none; font-size:13px; }
+@media (max-width:600px) { .ph-table th, .ph-table td { padding:5px 8px; } .ph-ref { display:none; } }
+"""
+        empty = '<div class="ph-card ph-none" style="padding:14px 16px;">No previous visit history available.</div>'
+        return HTMLResponse(
+            '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
+            '<title>Previous Patient History</title><style>' + css + '</style></head><body><div class="ph">'
+            '<a class="ph-back" href="/patient-results/' + str(patient_id) + '">&larr; Back to Result Entry</a>'
+            '<h2>Previous Patient History</h2>'
+            '<div class="ph-card ph-who"><strong>' + safe_name + '</strong><span>' + html.escape(phone or 'Phone not recorded') + ' &middot; ' + identity_note + '</span></div>'
+            + (''.join(visit_blocks) if visit_blocks else empty) + '</div></body></html>')
+    except Exception as exc:
+        return HTMLResponse("<h3>Unable to load previous history.</h3><p>Please contact the system administrator.</p>", status_code=500)
+    finally:
+        conn.close()
+
+
+# -------------------------------------------------------------
 # 2. DEDICATED TEST ENTRY & PRINT PAGE (With Lock & Reset Unlock Mechanism)
 # -------------------------------------------------------------
 @app.post("/reset-test-results/{patient_id}/{test_id}")
@@ -8306,7 +11825,7 @@ def test_entry_page(patient_id: int, test_id: int):
     if bool(p_dict.get("is_cancelled")):
         conn.close()
         manual_bill_no = str(p_dict.get("manual_bill_no") or "").strip()
-        ref_no = f"MED-{patient_id:04d}"
+        ref_no = f"{REF_PREFIX}-{patient_id:04d}"
         display_ref_no = f"{ref_no} / {manual_bill_no}" if manual_bill_no else ref_no
         return render_cancelled_bill_page(display_ref_no)
 
@@ -8396,6 +11915,9 @@ def test_entry_page(patient_id: int, test_id: int):
     patient_age_days = patient_age_to_days(p_row)
     patient_gender = p_dict.get("gender") or ""
 
+    auto_calc_off = get_auto_calc_off(cursor, patient_id, test_id)
+    auto_calc_toggle_html = _auto_calc_toggle_html(cursor, patient_id, test_id, auto_calc_off, has_results)
+
     param_form_html = ""
     
     # Input field attributes: If already saved (has_results), make them disabled (Locked)
@@ -8414,6 +11936,8 @@ def test_entry_page(patient_id: int, test_id: int):
             <span>Reference Range</span>
         </div>
         """
+        _pf_rr = _prefetch_ref_ranges(cursor, [_pp["id"] for _pp in params])
+        _pf_pr = _prefetch_param_results(cursor, patient_id, test_id)
         for p in params:
             p_id_param = p["id"]
             p_name_val = p["p_name"]
@@ -8427,7 +11951,7 @@ def test_entry_page(patient_id: int, test_id: int):
             # Patient-specific reference range wins over the parameter default.
             selected_ref = None
             try:
-                selected_ref = select_best_ref_range(cursor, p_id_param, patient_gender, patient_age_days)
+                selected_ref = select_best_ref_range(cursor, p_id_param, patient_gender, patient_age_days, prefetched=_pf_rr)
             except Exception:
                 selected_ref = None
             if not selected_ref:
@@ -8436,12 +11960,15 @@ def test_entry_page(patient_id: int, test_id: int):
             p_val = ""
             p_is_bold = 0
             try:
-                cursor.execute(
-                    "SELECT result_value, COALESCE(is_bold, 0) AS is_bold FROM patient_parameter_results "
-                    "WHERE patient_id = ? AND test_id = ? AND parameter_id = ?",
-                    (patient_id, test_id, p_id_param)
-                )
-                exist_res = cursor.fetchone()
+                if _pf_pr is not None:
+                    exist_res = _pf_pr.get(p_id_param)
+                else:
+                    cursor.execute(
+                        "SELECT result_value, COALESCE(is_bold, 0) AS is_bold FROM patient_parameter_results "
+                        "WHERE patient_id = ? AND test_id = ? AND parameter_id = ?",
+                        (patient_id, test_id, p_id_param)
+                    )
+                    exist_res = cursor.fetchone()
                 if exist_res and exist_res["result_value"] is not None:
                     p_val = str(exist_res["result_value"])
                 if exist_res:
@@ -8469,6 +11996,15 @@ def test_entry_page(patient_id: int, test_id: int):
                 calc_attr = input_attr
                 badge = ''
 
+            calc_data_attr = ""
+            if is_calculated:
+                # data-calc lets the "Auto calculate" tick switch this box
+                # between read-only (auto) and manual entry without a reload.
+                calc_data_attr = ' data-calc="1"'
+                badge = badge.replace('<span style="', '<span class="calc-badge" style="' + ('display:none;' if auto_calc_off else ''), 1)
+                if auto_calc_off:
+                    calc_attr = input_attr
+
             # Reference range now gets its own right-hand helper column so the
             # operator can verify limits while typing, instead of being tucked
             # under the parameter name on the left.
@@ -8493,7 +12029,7 @@ def test_entry_page(patient_id: int, test_id: int):
             param_form_html += f"""
             <div style="display:grid; grid-template-columns: minmax(200px,2fr) minmax(260px,3.4fr) 62px 90px minmax(140px,1.6fr); margin-bottom: 4px; align-items:center; gap:10px;">
                 <label style="font-weight:600;color:#334155;font-size:14px;">{html.escape(str(p_name_val))}{badge}</label>
-                <input type="text" name="param_{test_id}_{p_id_param}" value="{html.escape(final_val)}" placeholder="{'Auto calculated' if is_calculated else 'Enter result...'}" class="param-input" onkeydown="handleParamKeyNav(event, this)" {calc_attr}>
+                <input type="text" name="param_{test_id}_{p_id_param}" value="{html.escape(final_val)}" placeholder="{'Auto calculated' if (is_calculated and not auto_calc_off) else 'Enter result...'}" class="param-input" onkeydown="handleParamKeyNav(event, this)" {calc_attr}{calc_data_attr}>
                 {bold_html}
                 {unit_html}
                 {ref_html}
@@ -8555,7 +12091,7 @@ def test_entry_page(patient_id: int, test_id: int):
     # Only surfaced for culture/sensitivity tests, identified by test name
     # (this database has no separate test-type flag to key off).
     _t_name_lower = str(t_name or "").lower()
-    is_culture_test = any(k in _t_name_lower for k in ("culture", "sensitivity", "abst", "c/s", "c & s"))
+    is_culture_test = any(k in _t_name_lower for k in ("culture", "sensitivity", "abst", "c/s", "c & s")) or test_has_abst_params(cursor, test_id)
     abst_toggle_html = ""
     if is_culture_test:
         current_hide_abst = 0
@@ -8572,30 +12108,23 @@ def test_entry_page(patient_id: int, test_id: int):
 
         abst_toggle_html = f"""
         <div style="background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:12px 16px; margin-bottom:16px;">
-            <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:13.5px; font-weight:600; color:#9a3412;">
-                <input type="checkbox" name="hide_abst" value="1"{" checked" if current_hide_abst else ""} onchange="var b=this.parentElement.querySelector('.abst-saved'); fetch('/set-abst-visibility/{patient_id}/{test_id}',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:'hide='+(this.checked?1:0)}}).then(function(r){{b.textContent=r.ok?'\u2714 Saved':'Could not save';b.style.display='inline';}}).catch(function(){{b.textContent='Could not save';b.style.display='inline';}});" style="width:17px; height:17px; margin:0;">
+            <label style="display:flex; align-items:center; gap:10px; cursor:{"not-allowed" if has_results else "pointer"}; font-size:13.5px; font-weight:600; color:#9a3412;">
+                <input type="checkbox" name="hide_abst" value="1"{" checked" if current_hide_abst else ""}{" disabled" if has_results else ""} style="width:17px; height:17px; margin:0;">
                 <span><i class="fa-solid fa-flask-vial"></i> Hide ABST Section (No Growth / Not Applicable)</span>
-                <span class="abst-saved" style="display:none; margin-left:auto; color:#15803d; font-size:12px;"></span>
             </label>
             <div style="font-size:11.5px; color:#b45309; margin-top:6px; padding-left:27px;">
                 When ticked, the antibiotic susceptibility grid is omitted from the printed report, keeping &ldquo;No Growth&rdquo; reports clean.
+                Typing &ldquo;No growth&rdquo; in a result box ticks this automatically.
             </div>
         </div>
+        {ABST_AUTO_TICK_JS}
         """
 
     # Save button OR Locked Warning Message
     if has_results:
-        save_action_html = f"""
+        save_action_html = """
         <div class="locked-banner">
             🔒 This test result is saved & locked. To edit, click the Reset button below.
-        </div>
-        <div style="text-align:center; margin-top:14px;">
-            <a href="/whatsapp-share/{patient_id}/{test_id}" target="_blank" class="no-print" style="display:inline-flex; align-items:center; gap:8px; background:#25D366; color:#fff; padding:11px 24px; border-radius:8px; font-weight:700; font-size:14px; text-decoration:none;">
-                <i class="fa-brands fa-whatsapp" style="font-size:18px;"></i> Send This Report
-            </a>
-            <a href="/whatsapp-share-multi/{patient_id}" target="_blank" class="no-print" style="display:inline-flex; align-items:center; gap:8px; background:#128C7E; color:#fff; padding:11px 24px; border-radius:8px; font-weight:700; font-size:14px; text-decoration:none; margin-left:8px;">
-                <i class="fa-brands fa-whatsapp" style="font-size:18px;"></i> Send All Saved Reports
-            </a>
         </div>
         """
     else:
@@ -8612,6 +12141,21 @@ def test_entry_page(patient_id: int, test_id: int):
         <form action="/reset-test-results/{patient_id}/{test_id}" method="post" onsubmit="return confirm('Are you sure you want to reset/unlock this test to edit?');" style="margin-top: 15px; text-align: center;">
             <button type="submit" class="btn-reset no-print">🔄 Reset & Unlock Results</button>
         </form>
+        """
+
+    whatsapp_btn_html = ""
+    if has_results:
+        whatsapp_btn_html = f"""
+        <div style="text-align: center; margin-top: 15px;">
+            <a href="/whatsapp-share/{patient_id}/{test_id}" target="_blank" class="no-print"
+               style="display:inline-block; background:#25D366; color:#fff; padding:6px 14px; border-radius:8px; font-weight:700; font-size:12px; text-decoration:none;">
+                📲 Share This Report on WhatsApp
+            </a>
+            <a href="/whatsapp-share-multi/{patient_id}" target="_blank" class="no-print"
+               style="display:inline-block; background:#128C7E; color:#fff; padding:6px 14px; border-radius:8px; font-weight:700; font-size:12px; text-decoration:none; margin-left:8px;">
+                📲 Send All Saved Reports
+            </a>
+        </div>
         """
 
     doctor_field_html, center_field_html = build_doctor_center_fields(
@@ -8761,10 +12305,13 @@ def test_entry_page(patient_id: int, test_id: int):
                 <form action="/save-specific-test/{patient_id}/{test_id}" method="post">
                     {critical_box_html}
                     {abst_toggle_html}
+                    {auto_calc_toggle_html}
                     {param_form_html}
                     {save_action_html}
                 </form>
                 
+                {whatsapp_btn_html}
+
                 {reset_section_html}
                 
                <div style="text-align: center; margin-top: 12px;">
@@ -8907,7 +12454,15 @@ async def save_specific_test(patient_id: int, test_id: int, request: Request):
                     WHERE patient_id = ? AND test_id = ?
                 """, (value, patient_id, test_id))
 
-    # Automatically calculate derived parameters (LDL/VLDL/ratio/eGFR).
+    # "Auto calculate" tick (only present for tests with calculated parameters).
+    if form_data.get(f"auto_calc_present_{test_id}"):
+        _auto_off = not form_data.get(f"auto_calc_{test_id}")
+        set_auto_calc_off(cursor, patient_id, test_id, _auto_off)
+        if _auto_off:
+            save_manual_calculated_values(cursor, patient_id, test_id, form_data)
+
+    # Automatically calculate derived parameters (LDL/VLDL/ratio/eGFR);
+    # skipped by the function itself when Auto calculate is switched off.
     calculate_and_save_derived_results(cursor, patient_id, test_id)
 
     # Persist the "Hide ABST" preference for culture tests. The checkbox is
@@ -8938,7 +12493,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 # 1. PATIENT RESULTS & EDIT PAGE (Split Screen UI with Formatting Toolbar)
 # -------------------------------------------------------------
 @app.get("/patient-results/{patient_id}", response_class=HTMLResponse)
-def patient_results(request: Request, patient_id: int, updated: Optional[str] = Query(None), test_id: Optional[int] = Query(None)):
+def patient_results(request: Request, patient_id: int, updated: Optional[str] = Query(None)):
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -8973,7 +12528,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
     if bool(p.get("is_cancelled")):
         conn.close()
         manual_bill_no = str(p.get("manual_bill_no") or "").strip()
-        ref_no = f"MED-{patient_id:04d}"
+        ref_no = f"{REF_PREFIX}-{patient_id:04d}"
         display_ref_no = f"{ref_no} / {manual_bill_no}" if manual_bill_no else ref_no
         return render_cancelled_bill_page(display_ref_no)
 
@@ -9019,7 +12574,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
         cursor.execute("""
             SELECT pat.id as assigned_id, pat.test_id, pat.result, pat.comment,
                    COALESCE(t.test_name, tt.test_name, 'Unknown Test') as test_name,
-                   COALESCE(NULLIF(t.test_code, ''), '') as test_code,
+                   COALESCE(NULLIF(TRIM(t.test_code), ''), 'TEST-' || pat.test_id) as test_code_label,
                    COALESCE(t.category, tt.category, 'General Tests') as category_name
             FROM patient_assigned_tests pat
             LEFT JOIN tests t ON pat.test_id = t.id
@@ -9031,7 +12586,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
         cursor.execute("""
             SELECT pat.id as assigned_id, pat.test_id, pat.result, pat.comment,
                    COALESCE(t.test_name, 'Unknown Test') as test_name,
-                   COALESCE(NULLIF(t.test_code, ''), '') as test_code,
+                   COALESCE(NULLIF(TRIM(t.test_code), ''), 'TEST-' || pat.test_id) as test_code_label,
                    'General Tests' as category_name
             FROM patient_assigned_tests pat
             LEFT JOIN tests t ON pat.test_id = t.id
@@ -9043,59 +12598,38 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
     tests_by_category = {}
     total_tests = len(tests)
     completed_count = 0
+    _os_recv = set()
+    _os_panel = ""
+    try:
+        _ensure_outsource_tables(cursor)
+        cursor.execute("SELECT test_id FROM outsource_orders WHERE patient_id = ? AND status = 'Received'", (patient_id,))
+        _os_recv = {r[0] for r in cursor.fetchall()}
+        _os_panel = _os_patient_panel(cursor, patient_id)
+    except Exception as exc:
+        print("outsource panel skipped:", exc)
 
     for t_row in tests:
         cat_name = t_row["category_name"]
         if cat_name not in tests_by_category:
             tests_by_category[cat_name] = []
         tests_by_category[cat_name].append(t_row)
-        
-        if t_row["result"] and str(t_row["result"]).strip():
-            completed_count += 1
 
-    # 3. Build category headings, explicit test tabs and their result panels.
-    # The selected test is not advanced automatically; the operator changes
-    # it only by clicking another test tab. The selected ID is also preserved
-    # through Save using the ?test_id=... query string.
+    # 3. Build Categories, Parameters & Comment Boxes HTML with Formatting Toolbar
     categories_html = ""
     if tests:
         for category, cat_tests in tests_by_category.items():
-            category_tab_button_list = []
-            for item in cat_tests:
-                tab_test_id = int(item["test_id"])
-                # A tab is green only when a non-empty result is already
-                # persisted in the database; otherwise it remains red.
-                tab_is_saved = bool(item["result"] and str(item["result"]).strip())
-                if not tab_is_saved:
-                    try:
-                        cursor.execute(
-                            "SELECT 1 FROM patient_parameter_results "
-                            "WHERE patient_id = ? AND test_id = ? "
-                            "AND result_value IS NOT NULL AND TRIM(result_value) <> '' LIMIT 1",
-                            (patient_id, tab_test_id)
-                        )
-                        tab_is_saved = cursor.fetchone() is not None
-                    except Exception:
-                        tab_is_saved = False
-                tab_status_class = "saved" if tab_is_saved else "unsaved"
-                category_tab_button_list.append(
-                    f'<button type="button" class="result-test-tab {tab_status_class}" '
-                    f'data-test-tab="{tab_test_id}" onclick="selectResultTest({tab_test_id})">'
-                    f'<i class="fa-solid fa-circle"></i> '
-                    f'{html.escape(str(item["test_code"] or item["test_name"] or "Test"))}</button>'
-                )
-            category_tab_buttons = "".join(category_tab_button_list)
             categories_html += f"""
-            <div class="result-category-group" style="margin-bottom: 18px;">
-                <h4 class="result-category-heading">
-                    <i class="fa-solid fa-layer-group"></i> {html.escape(str(category or "General Tests"))}
+            <div class="result-test-category" style="margin-bottom: 25px;">
+                <h4 style="background: #e2e8f0; color: #0d47a1; padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 15px; font-weight: 700; border-left: 4px solid #0d47a1;">
+                    <i class="fa-solid fa-layer-group"></i> {category}
                 </h4>
-                <div class="result-test-tabs">{category_tab_buttons}</div>
             """
             
             for t in cat_tests:
                 t_id = t["test_id"]
                 t_name = t["test_name"]
+                # Compact tab label: prefer the configured test code (FBC, LIPID, etc.).
+                t_code_label = t["test_code_label"] if "test_code_label" in t.keys() else t_name
                 assigned_id = t["assigned_id"]
                 main_result = t["result"] if t["result"] else ""
                 test_comment = t["comment"] if "comment" in t.keys() and t["comment"] else ""
@@ -9140,6 +12674,11 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                 # the operator had to save first to see any of it.
                 param_values = []
                 has_saved_param_value = False
+                # One batched query each (instead of 4-5 queries per parameter).
+                _pf_ids = [_pi["id"] for _pi in params]
+                _pf_tp = _prefetch_tp_info(cursor, _pf_ids)
+                _pf_rr = _prefetch_ref_ranges(cursor, _pf_ids)
+                _pf_pr = _prefetch_param_results(cursor, patient_id, t_id)
                 for p_item in params:
                     p_id_param = p_item["id"]
                     p_name_val = p_item["p_name"]
@@ -9157,8 +12696,11 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     unit_val = ""
                     tmpl_ref = ""
                     try:
-                        cursor.execute("SELECT COALESCE(unit,'') AS u, COALESCE(ref_range,'') AS r FROM test_parameters WHERE id = ?", (p_id_param,))
-                        ur_row = cursor.fetchone()
+                        if _pf_tp is not None and p_id_param in _pf_tp:
+                            ur_row = _pf_tp[p_id_param]
+                        else:
+                            cursor.execute("SELECT COALESCE(unit,'') AS u, COALESCE(ref_range,'') AS r FROM test_parameters WHERE id = ?", (p_id_param,))
+                            ur_row = cursor.fetchone()
                         if ur_row:
                             unit_val = ur_row["u"] or ""
                             tmpl_ref = ur_row["r"] or ""
@@ -9168,7 +12710,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     # Gender/age-aware range wins over the template default.
                     selected_ref = ""
                     try:
-                        selected_ref = select_best_ref_range(cursor, int(p_id_param), p_gender, p_age_days_val) or ""
+                        selected_ref = select_best_ref_range(cursor, int(p_id_param), p_gender, p_age_days_val, prefetched=_pf_rr) or ""
                     except Exception:
                         selected_ref = ""
                     if not selected_ref:
@@ -9177,8 +12719,11 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     p_val = ""
                     p_bold = 0
                     try:
-                        cursor.execute("SELECT result_value, COALESCE(is_bold, 0) AS is_bold FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? AND parameter_id = ?", (patient_id, t_id, p_id_param))
-                        exist_res = cursor.fetchone()
+                        if _pf_pr is not None:
+                            exist_res = _pf_pr.get(p_id_param)
+                        else:
+                            cursor.execute("SELECT result_value, COALESCE(is_bold, 0) AS is_bold FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? AND parameter_id = ?", (patient_id, t_id, p_id_param))
+                            exist_res = cursor.fetchone()
                         if exist_res:
                             p_val = exist_res["result_value"]
                             p_bold = int(exist_res["is_bold"] or 0)
@@ -9188,8 +12733,11 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     # default bold setting from the test template.
                     if not p_val or not str(p_val).strip():
                         try:
-                            cursor.execute("SELECT COALESCE(is_bold, 0) AS b FROM test_parameters WHERE id = ?", (p_id_param,))
-                            b_row = cursor.fetchone()
+                            if _pf_tp is not None and p_id_param in _pf_tp:
+                                b_row = _pf_tp[p_id_param]
+                            else:
+                                cursor.execute("SELECT COALESCE(is_bold, 0) AS b FROM test_parameters WHERE id = ?", (p_id_param,))
+                                b_row = cursor.fetchone()
                             if b_row:
                                 p_bold = int(b_row["b"] or 0)
                         except Exception:
@@ -9200,6 +12748,13 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     param_values.append((p_id_param, p_name_val, default_val, p_val, unit_val, selected_ref, p_bold))
 
                 has_results = bool(main_result and str(main_result).strip()) or has_saved_param_value
+                if has_results:
+                    # Used by the Verified / Pending badge: parameter-based
+                    # tests (FBC etc.) keep their values in patient_parameter_results,
+                    # not in the single "result" column, so both must count.
+                    completed_count += 1
+                elif t_id in _os_recv:
+                    completed_count += 1
 
                 if has_results:
                     value_input_attr = 'disabled style="flex: 2; padding: 5px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; outline: none; background: #f1f5f9; color: #64748b; cursor: not-allowed;"'
@@ -9216,45 +12771,23 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                 </form>
                 """ if has_results else ""
 
-                # ---- WhatsApp button (only once results are saved) ----
-                wa_btn_html = f"""
+                whatsapp_btn_html = f"""
                                 <label title="Include in 'Send Selected'" style="display: flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; color: #166534; cursor: pointer; margin: 0;"><input type="checkbox" class="wa-pick" value="{t_id}" checked onchange="waCount()" style="width: 14px; height: 14px; margin: 0;"> Select</label>
-                                <a href="/whatsapp-share/{p_id}/{t_id}" target="_blank" title="Send this report to the patient on WhatsApp" style="background: #25D366; color: white; border: none; padding: 3px 9px; border-radius: 5px; font-weight: 600; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px;">
-                                    <i class="fa-brands fa-whatsapp" style="font-size:13px;"></i> WhatsApp
-                                </a>""" if has_results else ""
-
-                # ---- Culture / ABST: "Hide ABST" toggle on this screen too ----
-                abst_block_html = ""
-                _tn_low = str(t_name or "").lower()
-                if any(k in _tn_low for k in ("culture", "sensitivity", "abst", "c/s", "c & s")):
-                    _cur_hide = 0
-                    try:
-                        cursor.execute("SELECT COALESCE(hide_abst, 0) AS hide_abst FROM patient_assigned_tests WHERE patient_id = ? AND test_id = ?", (patient_id, t_id))
-                        _hr = cursor.fetchone()
-                        if _hr:
-                            _cur_hide = int(_hr["hide_abst"] or 0)
-                    except Exception:
-                        _cur_hide = 0
-                    abst_block_html = f"""
-                        <input type="hidden" name="abst_toggle_present" value="1">
-                        <div style="background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:10px 14px; margin-bottom:10px;">
-                            <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:13px; font-weight:600; color:#9a3412;">
-                                <input type="checkbox" name="hide_abst" value="1"{" checked" if _cur_hide else ""} onchange="var b=this.parentElement.querySelector('.abst-saved'); fetch('/set-abst-visibility/{p_id}/{t_id}',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:'hide='+(this.checked?1:0)}}).then(function(r){{b.textContent=r.ok?'\u2714 Saved':'Could not save';b.style.display='inline';}}).catch(function(){{b.textContent='Could not save';b.style.display='inline';}});" style="width:16px; height:16px; margin:0;">
-                                <span><i class="fa-solid fa-flask-vial"></i> Hide ABST Section (No Growth / Not Applicable)</span>
-                                <span class="abst-saved" style="display:none; margin-left:auto; color:#15803d; font-size:12px;"></span>
-                            </label>
-                        </div>"""
+                                <a href="/whatsapp-share/{p_id}/{t_id}" target="_blank" title="Send this report to the patient on WhatsApp" style="background: #25D366; color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; cursor: pointer; text-decoration: none; display: flex; align-items: center; gap: 5px;">
+                                    <i class="fa-brands fa-whatsapp"></i> WhatsApp
+                                </a>
+                """ if has_results else ""
 
                 categories_html += f"""
-                <section class="result-test-panel" data-test-panel="{int(t_id)}" style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.03);">
+                <div class="result-test-card" data-test-id="{t_id}" data-test-name="{html.escape(str(t_code_label or t_name), quote=True)}" data-saved="{"true" if has_results else "false"}" style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.03);">
                     <form action="/save-test-results" method="post" style="margin: 0;">
                         <input type="hidden" name="patient_id" value="{p_id}">
+                        <input type="hidden" name="active_test_id" value="{t_id}">
                         <input type="hidden" name="test_id" value="{t_id}">
                         <input type="hidden" name="assigned_id" value="{assigned_id}">
                         
-                        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #f1f5f9; padding-bottom: 8px; margin-bottom: 10px;">
+                        <div class="rt-toolbar" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #f1f5f9; padding-bottom: 8px; margin-bottom: 10px;">
                             <div style="display: flex; align-items: center; gap: 10px;">
-                                <strong style="color: #0f172a; font-size: 15px;"><i class="fa-solid fa-vial"></i> {t_name}</strong>
                                 {lock_badge_html}
                             </div>
                             
@@ -9265,15 +12798,15 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                                 
                                 <a href="/print-report/{p_id}/{t_id}" target="_blank" style="background: #0284c7; color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; cursor: pointer; text-decoration: none; display: flex; align-items: center; gap: 5px;">
                                     <i class="fa-solid fa-print"></i> Print
-                                </a>{wa_btn_html}
+                                </a>
+                                {whatsapp_btn_html}
                             </div>
                         </div>
-                {abst_block_html}
                 """
                 
                 if params:
                     categories_html += f"""
-                    <div style="display: grid; grid-template-columns: minmax(140px,1.6fr) minmax(90px,1.8fr) 50px 60px minmax(90px,1.3fr); gap:8px; padding-bottom:4px; margin-bottom:4px; border-bottom:1px solid #e2e8f0; font-size:10px; font-weight:700; color:#94a3b8; text-transform:uppercase; letter-spacing:0.3px;">
+                    <div class="rt-head" style="display: grid; grid-template-columns: minmax(140px,1.6fr) minmax(90px,1.8fr) 50px 60px minmax(90px,1.3fr); gap:8px; padding-bottom:4px; margin-bottom:4px; border-bottom:1px solid #e2e8f0; font-size:10px; font-weight:700; color:#94a3b8; text-transform:uppercase; letter-spacing:0.3px;">
                         <span>Parameter</span><span>Result</span><span style="text-align:center;">Bold</span><span>Unit</span><span>Ref. Range</span>
                     </div>
                     <div style="display: grid; gap: 4px; margin-bottom: 8px;">"""
@@ -9289,7 +12822,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                         unit_html = f'<span style="font-size:11.5px;color:#64748b;">{html.escape(str(unit_val))}</span>' if unit_val else '<span></span>'
 
                         categories_html += f"""
-                        <div style="display: grid; grid-template-columns: minmax(140px,1.6fr) minmax(90px,1.8fr) 50px 60px minmax(90px,1.3fr); align-items: center; gap: 8px; padding: 2px 0;">
+                        <div class="rt-row" style="display: grid; grid-template-columns: minmax(140px,1.6fr) minmax(90px,1.8fr) 50px 60px minmax(90px,1.3fr); align-items: center; gap: 8px; padding: 2px 0;">
                             <label style="font-size: 13px; font-weight: 600; color: #475569;">{html.escape(str(p_name_val))}</label>
                             <input type="text" name="param_{t_id}_{p_id_param}" value="{html.escape(str(final_val))}" placeholder="Result..." class="param-input" onkeydown="handleParamKeyNav(event, this)" {value_input_attr}>
                             <label style="display:flex;align-items:center;gap:3px;font-size:10.5px;color:#64748b;cursor:{'not-allowed' if has_results else 'pointer'};white-space:nowrap;" title="Print this result in bold on the report">
@@ -9300,6 +12833,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                         </div>
                         """
                     categories_html += "</div>"
+                    categories_html += _auto_calc_toggle_html(cursor, p_id, t_id, None, has_results)
                 else:
                     categories_html += f"""
                     <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
@@ -9312,7 +12846,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                 # Only rendered for culture-type tests. The hidden companion
                 # field lets the save handler distinguish "unticked" from
                 # "not on screen", since unchecked boxes submit nothing.
-                if test_is_culture(t_name):
+                if test_is_culture(t_name) or test_has_abst_params(cursor, t_id):
                     try:
                         cursor.execute("SELECT COALESCE(hide_abst, 0) AS h FROM patient_assigned_tests WHERE id = ?", (assigned_id,))
                         _h_row = cursor.fetchone()
@@ -9327,6 +12861,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                             Hide ABST Section (No Growth)
                         </label>
                     </div>
+                    {ABST_AUTO_TICK_JS}
                     """
 
                 # --- TEST COMMENT / REMARK BOX WITH FORMATTING TOOLBAR ---
@@ -9346,7 +12881,7 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                 </div>
                 </form>
                 {reset_button_html}
-                </section>
+                </div>
                 """
             categories_html += "</div>"
     else:
@@ -9428,60 +12963,64 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
         <title>Patient Result Management</title>
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
         <style>
-            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }}
+            /* Reset scoped to this page's content so it no longer leaks into the shared header/sidebar. */
+            :where(.container, .container *) {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter','Segoe UI',Tahoma,Geneva,Verdana,sans-serif; }}
             body {{ background: #f4f7fe; color: #1b2559; padding: 24px; }}
-            .container {{ max-width: 1480px; margin: auto; }}
-            .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }}
-            .back-link {{ color: #0d47a1; text-decoration: none; font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; }}
-            .main-grid {{ display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 24px; align-items: start; }}
-            @media (max-width: 992px) {{ .main-grid {{ grid-template-columns: 1fr; gap:16px; }} }}
-            .card-box {{ background: white; padding: 24px; border-radius: 12px; box-shadow: 0px 8px 24px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }}
-            .card-box h3 {{ font-size: 16px; color: #0d47a1; font-weight: 700; margin-bottom: 18px; border-bottom: 2px solid #f1f5f9; padding-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }}
-            .form-group {{ margin-bottom: 14px; }}
-            .form-group label {{ display: block; font-size: 12px; font-weight: 700; color: #475569; margin-bottom: 5px; }}
-            .form-group input, .form-group select {{ width: 100%; padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; outline: none; background: #f8fafc; }}
-            .form-group input:focus, .form-group select:focus {{ border-color: #0d47a1; background: white; }}
+            .container {{ max-width: 1400px; margin: auto; }}
+            .top-bar {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }}
+            .back-link {{ color: #0d47a1; text-decoration: none; font-weight: 700; font-size: 13px; display: inline-flex; align-items: center; gap: 7px;
+                         padding: 7px 14px; border: 1px solid #c3d2ea; border-radius: 6px; background: #fff; }}
+            .back-link:hover {{ background: #eaf1fc; }}
+            .main-grid {{ display: grid; grid-template-columns: minmax(300px, 0.3fr) minmax(0, 1fr); gap: 18px; align-items: start; }}
+            @media (max-width: 992px) {{ .main-grid {{ grid-template-columns: 1fr; }} }}
+            .card-box {{ background: #fff; padding: 18px; border-radius: 12px; box-shadow: 0 2px 10px rgba(15,55,130,.06); border: 1px solid #e2e8f0; }}
+            .card-box h3 {{ font-size: 14px; color: #0d47a1; font-weight: 700; margin-bottom: 14px; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px;
+                           display: flex; justify-content: space-between; align-items: center; }}
+            .form-group {{ margin-bottom: 11px; }}
+            .form-group label {{ display: block; font-size: 11.5px; font-weight: 700; color: #475569; margin-bottom: 4px; }}
+            .form-group input, .form-group select {{ width: 100%; height: 36px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; outline: none; background: #fff; }}
+            .form-group input:focus, .form-group select:focus {{ border-color: #0d47a1; box-shadow: 0 0 0 2px rgba(13,71,161,.15); }}
             .row-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
-            .btn-save {{ background: #0d47a1; color: white; border: none; padding: 12px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; width: 100%; margin-top: 10px; }}
+            .btn-save {{ background: #0d47a1; color: #fff; border: none; height: 38px; border-radius: 6px; font-weight: 700; font-size: 13px; cursor: pointer; width: 100%; margin-top: 6px; }}
             .btn-save:hover {{ background: #0a3880; }}
-            .result-category-heading {{ background:#e2e8f0; color:#0d47a1; padding:10px 14px; border-radius:8px; font-size:14px; margin:0 0 12px; font-weight:700; border-left:4px solid #0d47a1; }}
-            .result-test-tabs {{ display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }}
-            .result-test-tab {{ display:inline-flex; align-items:center; justify-content:center; gap:8px; min-width:130px; padding:10px 16px; border:1px solid #dc2626; border-radius:11px; background:#fee2e2; color:#991b1b; font-size:13px; font-weight:700; cursor:pointer; transition:background .15s,border-color .15s,box-shadow .15s; }}
-            .result-test-tab.unsaved {{ background:#fee2e2; border-color:#dc2626; color:#991b1b; }}
-            .result-test-tab.saved {{ background:#dcfce7; border-color:#16a34a; color:#166534; }}
-            .result-test-tab.unsaved i {{ font-size:8px; color:#dc2626; }}
-            .result-test-tab.saved i {{ font-size:8px; color:#16a34a; }}
-            .result-test-tab.unsaved:hover {{ background:#fecaca; }}
-            .result-test-tab.saved:hover {{ background:#bbf7d0; }}
-            .result-test-tab.active {{ box-shadow:0 0 0 2px rgba(15,23,42,.18); }}
-            .result-test-panel[hidden] {{ display:none !important; }}
-            @media(max-width:700px) {{ .main-grid {{ grid-template-columns:1fr; }} .result-test-tab {{ flex:1 1 120px; min-width:0; }} }}
-        </style>
-        <script>
-            function selectResultTest(testId) {{
-                document.querySelectorAll('.result-test-panel').forEach(function(panel) {{
-                    panel.hidden = panel.getAttribute('data-test-panel') !== String(testId);
-                }});
-                document.querySelectorAll('.result-test-tab').forEach(function(tab) {{
-                    var active = tab.getAttribute('data-test-tab') === String(testId);
-                    tab.classList.toggle('active', active);
-                    tab.setAttribute('aria-selected', active ? 'true' : 'false');
-                }});
-                try {{
-                    var url = new URL(window.location.href);
-                    url.searchParams.set('test_id', String(testId));
-                    window.history.replaceState({{}}, '', url.toString());
-                }} catch (e) {{}}
+
+            /* Test tabs: compact tab strip (red = not saved yet, green = saved) */
+            .result-test-tabs {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0; }}
+            .result-test-tab {{ min-width: 0; padding: 6px 14px; border: 1px solid #fca5a5; border-radius: 8px; background: #fff1f2; color: #991b1b; font-size: 12.5px; font-weight: 700; cursor: pointer; }}
+            .result-test-tab:before {{ content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #ef4444; margin-right: 7px; vertical-align: 1px; }}
+            .result-test-tab[data-saved="true"] {{ background: #f0fdf4; border-color: #86efac; color: #166534; }}
+            .result-test-tab[data-saved="true"]:before {{ background: #22c55e; }}
+            .result-test-tab:hover {{ filter: brightness(.97); }}
+            .result-test-tab.active {{ box-shadow: 0 0 0 2px #0d47a1; border-color: #0d47a1; }}
+
+            .result-test-category {{ margin-bottom: 14px !important; }}
+            .result-test-category > h4 {{ background: #eef3fb !important; color: #0d47a1 !important; border-left: 3px solid #0d47a1 !important; border-radius: 6px !important;
+                                         font-size: 13px !important; padding: 8px 12px !important; margin-bottom: 12px !important; }}
+            .result-test-card {{ background: #fff !important; border: 1px solid #dbe4f1 !important; border-radius: 10px !important; padding: 14px 16px !important; box-shadow: none !important; margin-bottom: 10px !important; }}
+            .rt-toolbar {{ border-bottom: 1px solid #e2e8f0 !important; padding-bottom: 10px !important; margin-bottom: 12px !important; flex-wrap: wrap; gap: 8px; }}
+            .rt-toolbar button, .rt-toolbar a {{ height: 32px; padding: 0 12px !important; border-radius: 6px !important; font-size: 12px !important; }}
+            .rt-toolbar button:hover, .rt-toolbar a:hover {{ filter: brightness(1.08); }}
+
+            /* Parameter grid: header strip + comfortable rows */
+            .rt-head {{ padding: 8px 8px !important; margin-bottom: 0 !important; background: #f1f5f9; border-radius: 6px 6px 0 0; border-bottom: 1px solid #e2e8f0 !important; font-size: 11px !important; color: #64748b !important; }}
+            .rt-row {{ padding: 3px 8px !important; border-bottom: 1px solid #eef2f7; }}
+            .rt-row:hover {{ background: #f5f8fe; }}
+            .rt-row > label:first-child {{ color: #1e293b !important; }}
+            .rt-row input.param-input {{ height: 32px; padding: 0 10px !important; border: 1px solid #cbd5e1 !important; border-radius: 6px !important; font-size: 13.5px !important; background: #fff; }}
+            .rt-row input.param-input:focus {{ border-color: #0d47a1 !important; box-shadow: 0 0 0 2px rgba(13,71,161,.15); }}
+            .rt-row input.param-input:disabled {{ background: #f1f5f9 !important; color: #64748b !important; }}
+
+            /* WhatsApp multi-send bar: slimmer */
+            #wa-multi-bar {{ padding: 8px 14px !important; margin-bottom: 12px !important; border-radius: 8px !important; gap: 10px !important; }}
+            #wa-multi-bar button {{ padding: 0 14px !important; height: 34px; font-size: 12.5px !important; border-radius: 6px !important; }}
+            #wa-multi-bar > div {{ font-size: 13px !important; }}
+
+            @media (max-width: 640px) {{
+              body {{ padding: 8px; }}
+              .card-box {{ padding: 14px; }}
+              .result-test-tab {{ flex: 1 1 42%; padding: 7px 8px; }}
             }}
-            document.addEventListener('DOMContentLoaded', function() {{
-                var requested = new URLSearchParams(window.location.search).get('test_id');
-                var available = Array.prototype.map.call(document.querySelectorAll('.result-test-tab'), function(tab) {{
-                    return tab.getAttribute('data-test-tab');
-                }});
-                var initial = requested && available.indexOf(requested) >= 0 ? requested : (available[0] || null);
-                if (initial) selectResultTest(initial);
-            }});
-        </script>
+        </style>
         <script>
             function formatText(fieldId, startTag, endTag) {{
                 var field = document.getElementById(fieldId);
@@ -9511,6 +13050,51 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     if (inputs[nextIdx].select) inputs[nextIdx].select();
                 }}
             }}
+            // Test tabs are operator-controlled. Saving a test returns to that
+            // same test tab; no automatic advance to the next assigned test.
+            document.addEventListener('DOMContentLoaded', function() {{
+                var host = document.querySelector('.main-grid .card-box:last-child');
+                if (!host) return;
+                var cards = Array.prototype.slice.call(host.querySelectorAll('.result-test-card'));
+                if (!cards.length) return;
+                var tabBar = document.createElement('div');
+                tabBar.className = 'result-test-tabs';
+                tabBar.setAttribute('role', 'tablist');
+                var params = new URLSearchParams(window.location.search);
+                var requested = params.get('active_test_id');
+                var activeId = cards.some(function(c) {{ return c.getAttribute('data-test-id') === requested; }}) ? requested : cards[0].getAttribute('data-test-id');
+                function activate(id) {{
+                    cards.forEach(function(card) {{
+                        var active = card.getAttribute('data-test-id') === String(id);
+                        card.style.display = active ? 'block' : 'none';
+                    }});
+                    host.querySelectorAll('.result-test-category').forEach(function(group) {{
+                        var containsActive = !!group.querySelector('.result-test-card[data-test-id="' + String(id) + '"]');
+                        group.style.display = containsActive ? 'block' : 'none';
+                    }});
+                    Array.prototype.forEach.call(tabBar.querySelectorAll('button'), function(btn) {{
+                        var active = btn.getAttribute('data-test-id') === String(id);
+                        btn.classList.toggle('active', active);
+                        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+                    }});
+                    host.querySelectorAll('input[name="active_test_id"]').forEach(function(input) {{ input.value = id; }});
+                    try {{ var u = new URL(window.location.href); u.searchParams.set('active_test_id', id); history.replaceState(null, '', u.toString()); }} catch(e) {{}}
+                }}
+                cards.forEach(function(card) {{
+                    var id = card.getAttribute('data-test-id');
+                    var btn = document.createElement('button');
+                    btn.type = 'button'; btn.className = 'result-test-tab';
+                    btn.setAttribute('role', 'tab'); btn.setAttribute('data-test-id', id);
+                    btn.setAttribute('data-saved', card.getAttribute('data-saved') === 'true' ? 'true' : 'false');
+                    btn.textContent = card.getAttribute('data-test-name') || ('TEST-' + id);
+                    btn.addEventListener('click', function() {{ activate(id); }});
+                    tabBar.appendChild(btn);
+                }});
+                var firstCategory = host.querySelector('.result-test-category');
+                if (firstCategory) host.insertBefore(tabBar, firstCategory);
+                else host.insertBefore(tabBar, host.firstChild);
+                activate(activeId);
+            }});
         </script>
     </head>
     <body>
@@ -9521,11 +13105,20 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
             </div>
 
             {alert_banner}
+            {_os_panel}
 
             <div class="main-grid">
                 <!-- LEFT SIDE: Editable Patient Info Form -->
                 <div class="card-box" style="height: fit-content;">
-                    <h3><span><i class="fa-solid fa-user-pen"></i> Edit Patient Info</span> <span style="font-size: 12px; opacity: 0.7;">#{p_id}</span></h3>
+                    <h3 style="gap:8px; flex-wrap:wrap;">
+                        <span><i class="fa-solid fa-user-pen"></i> Edit Patient Info</span>
+                        <span style="display:flex;align-items:center;gap:8px;">
+                            <a href="/patient-history/{p_id}" target="_blank" rel="noopener" style="background:#eaf2ff;color:#0d47a1;border:1px solid #bfdbfe;padding:6px 10px;border-radius:7px;text-decoration:none;font-size:11px;font-weight:700;white-space:nowrap;">
+                                <i class="fa-solid fa-clock-rotate-left"></i> Previous History
+                            </a>
+                            <span style="font-size:12px;opacity:.7;">#{p_id}</span>
+                        </span>
+                    </h3>
                     <div style="font-size:15px; font-weight:700; color:#0f172a; margin:-10px 0 16px 0;">{p_title} {p_name}</div>
                     <form action="/update-patient-details" method="post">
                         <input type="hidden" name="patient_id" value="{p_id}">
@@ -9768,7 +13361,7 @@ def cancel_invoice(invoice_id: int, request: Request):
     conn.commit()
     conn.close()
 
-    ref_no = f"MED-{invoice_id:04d}"
+    ref_no = f"{REF_PREFIX}-{invoice_id:04d}"
     manual_bill_no = str(row["manual_bill_no"] or "").strip()
     display_ref_no = f"{ref_no} / {manual_bill_no}" if manual_bill_no else ref_no
     success_msg = f"Bill {display_ref_no} cancelled successfully."
@@ -9800,7 +13393,7 @@ def cancel_invoice(invoice_id: int, request: Request):
 _BILLING_READY = False
 _BILLING_METHODS = ("Cash", "Card", "Bank Transfer")
 _BILLING_LAB_NAME = "MEDISTAR"
-_BILLING_PREFIX = "MED"   # bill number prefix, e.g. MED-0012 (lab 2 uses PRI)
+_BILLING_PREFIX = "MED"   # bill number prefix, e.g. KOL-0012
 _BILLING_LAB_SUB = "MEDICAL LABORATORY"
 
 
@@ -10075,6 +13668,358 @@ def _bill_save_discount(cur, pid, discount, note, user, now_iso):
 
 def _json_err(msg, code=400):
     return JSONResponse({"ok": False, "error": msg}, status_code=code)
+
+
+# =============================================================
+# BILL & TEST MANAGEMENT (additive endpoints + audit trail)
+# Existing billing APIs and patient/result routes are left unchanged.
+# =============================================================
+def _ensure_management_audit(cur):
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS patient_test_management_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            test_id INTEGER,
+            test_name TEXT,
+            reason TEXT NOT NULL DEFAULT '',
+            snapshot_json TEXT,
+            performed_by TEXT,
+            performed_at TEXT NOT NULL
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ptma_patient ON patient_test_management_audit(patient_id, performed_at)")
+
+
+def _management_allowed(request: Request) -> bool:
+    return user_can(request, "can_cancel_bills") or user_can(request, "reports")
+
+
+@app.get("/api/management/patients")
+def api_management_patients(request: Request, q: str = ""):
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    conn, cur = _billing_conn()
+    try:
+        _ensure_management_audit(cur)
+        q = (q or "").strip()
+        where = "(p.is_cancelled IS NULL OR p.is_cancelled = 0)"
+        params = []
+        if q:
+            like = f"%{q}%"
+            where += " AND (p.name LIKE ? OR p.phone LIKE ? OR p.manual_bill_no LIKE ? OR CAST(p.id AS TEXT) LIKE ? OR (? || printf('%04d', p.id)) LIKE ?)"
+            params.extend([like, like, like, like, f"{_BILLING_PREFIX}-", like])
+        cur.execute(f"""
+            SELECT p.id AS pid, p.title, p.name, p.phone, p.created_at, p.manual_bill_no,
+                   p.age_years, p.age_months, p.age_days, p.gender,
+                   COALESCE((SELECT SUM(COALESCE(pat.price_override,t.price,0))
+                             FROM patient_assigned_tests pat JOIN tests t ON t.id=pat.test_id
+                             WHERE pat.patient_id=p.id),0) AS gross,
+                   COALESCE(ba.discount,0) AS discount,
+                   COALESCE((SELECT SUM(CASE WHEN bp.kind='refund' THEN -bp.amount ELSE bp.amount END)
+                             FROM bill_payments bp WHERE bp.patient_id=p.id),0) AS paid,
+                   CASE WHEN substr(p.created_at,1,10) >= ? OR ba.patient_id IS NOT NULL
+                             OR EXISTS (SELECT 1 FROM bill_payments bp2 WHERE bp2.patient_id=p.id)
+                        THEN 1 ELSE 0 END AS live
+            FROM patients p LEFT JOIN bill_accounts ba ON ba.patient_id=p.id
+            WHERE {where} ORDER BY p.id DESC LIMIT 80
+        """, [_billing_go_live(cur)] + params)
+        patients = []
+        for r in cur.fetchall():
+            st = _bill_status(r["gross"], r["discount"], r["paid"], bool(r["live"]))
+            patients.append({
+                "pid": r["pid"], "ref": _bill_ref(r["pid"]),
+                "manual_bill_no": str(r["manual_bill_no"] or ""),
+                "name": f"{(r['title'] or '').strip()} {(r['name'] or '').strip()}".strip(),
+                "phone": str(r["phone"] or ""), "gender": str(r["gender"] or ""),
+                "age": format_age_components(r["age_years"], r["age_months"], r["age_days"]),
+                "created": _fmt_dt(r["created_at"]), **st
+            })
+        conn.commit()
+        return {"ok": True, "patients": patients}
+    finally:
+        conn.close()
+
+
+def _mgmt_lock_map(cur, pid):
+    """{assigned_row_id: reason} for tests that must NOT be removed: a saved or
+    typed result, saved parameter values, or a verified result."""
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(patient_assigned_tests)").fetchall()}
+    sel = ["id", "test_id", "saved_at", "result"]
+    sel.append("COALESCE(verified,0) AS verified" if "verified" in cols else "0 AS verified")
+    sel.append("COALESCE(verified_at,'') AS verified_at" if "verified_at" in cols else "'' AS verified_at")
+    cur.execute(f"SELECT {', '.join(sel)} FROM patient_assigned_tests WHERE patient_id=?", (pid,))
+    rows = cur.fetchall()
+    with_params = set()
+    try:
+        cur.execute("SELECT DISTINCT test_id FROM patient_parameter_results "
+                    "WHERE patient_id=? AND TRIM(COALESCE(result_value,''))<>''", (pid,))
+        with_params = {int(r[0]) for r in cur.fetchall()}
+    except Exception:
+        pass
+    out = {}
+    for r in rows:
+        if bool(r["verified"]) or bool(r["verified_at"]):
+            out[int(r["id"])] = "Verified"
+        elif bool(r["saved_at"]) or bool(str(r["result"] or "").strip()):
+            out[int(r["id"])] = "Result saved"
+        elif r["test_id"] is not None and int(r["test_id"]) in with_params:
+            out[int(r["id"])] = "Result entered"
+    return out
+
+
+def _mgmt_bill(cur, pid):
+    """Bill for the management screen, with the lock state of every test."""
+    bill = _bill_load(cur, pid)
+    if not bill:
+        return None
+    locks = _mgmt_lock_map(cur, pid)
+    for test in bill.get("tests", []):
+        reason = locks.get(int(test["row_id"]))
+        test["locked"] = bool(reason)
+        test["lock_reason"] = reason or ""
+    return bill
+
+
+@app.get("/api/management/patient/{pid}")
+def api_management_patient(pid: int, request: Request):
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("SELECT COALESCE(is_cancelled,0) FROM patients WHERE id=?", (pid,))
+        flag = cur.fetchone()
+        if not flag:
+            return _json_err("Patient not found.", 404)
+        if flag[0]:
+            return _json_err("This registration is already cancelled.")
+        return _mgmt_bill(cur, pid)
+    finally:
+        conn.close()
+
+
+@app.get("/api/management/tests")
+def api_management_tests(request: Request, patient_id: int, q: str = ""):
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("SELECT 1 FROM patients WHERE id=? AND (is_cancelled IS NULL OR is_cancelled=0)", (patient_id,))
+        if not cur.fetchone():
+            return _json_err("Active patient not found.", 404)
+        sql = "SELECT id,test_name,COALESCE(price,0) AS price,COALESCE(department,'') AS dept FROM tests WHERE id NOT IN (SELECT test_id FROM patient_assigned_tests WHERE patient_id=? AND test_id IS NOT NULL)"
+        params = [patient_id]
+        if q.strip():
+            sql += " AND test_name LIKE ?"
+            params.append(f"%{q.strip()}%")
+        sql += " ORDER BY test_name LIMIT 60"
+        cur.execute(sql, params)
+        return {"ok": True, "tests": [{"id": r["id"], "name": r["test_name"], "price": _money(r["price"]), "dept": r["dept"]} for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+@app.post("/api/management/add-test")
+async def api_management_add_test(request: Request):
+    import json as _json
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    try:
+        data = await request.json()
+        pid, test_id = int(data.get("patient_id")), int(data.get("test_id"))
+        reason = " ".join(str(data.get("reason") or "").split())[:500]
+    except Exception:
+        return _json_err("Invalid request.")
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT COALESCE(is_cancelled,0) FROM patients WHERE id=?", (pid,))
+        patient = cur.fetchone()
+        if not patient:
+            conn.rollback(); return _json_err("Patient not found.", 404)
+        if patient[0]:
+            conn.rollback(); return _json_err("This registration is cancelled.")
+        cur.execute("SELECT id,test_name,COALESCE(price,0) AS price FROM tests WHERE id=?", (test_id,))
+        test = cur.fetchone()
+        if not test:
+            conn.rollback(); return _json_err("Test not found.", 404)
+        cur.execute("SELECT 1 FROM patient_assigned_tests WHERE patient_id=? AND test_id=? LIMIT 1", (pid, test_id))
+        if cur.fetchone():
+            conn.rollback(); return _json_err("This test is already assigned to this patient.")
+        now_iso = now_colombo().isoformat(timespec="seconds")
+        cur.execute("INSERT INTO patient_assigned_tests (patient_id,test_id,assigned_date) VALUES (?,?,?)", (pid, test_id, now_iso))
+        _ensure_management_audit(cur)
+        cur.execute("INSERT INTO patient_test_management_audit (patient_id,action,test_id,test_name,reason,snapshot_json,performed_by,performed_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (pid, "ADD_TEST", test_id, test["test_name"], reason, _json.dumps({"price": _money(test["price"])}), _billing_user(request), now_iso))
+        conn.commit()
+        bill = _mgmt_bill(cur, pid); bill["can_cancel"] = _billing_can_cancel(request)
+        bill["changed"] = {"action": "add", "test": test["test_name"], "price": _money(test["price"])}
+        return bill
+    except Exception as e:
+        conn.rollback()
+        return _json_err(f"Could not add test: {e}", 500)
+    finally:
+        conn.close()
+
+
+@app.post("/api/management/add-tests")
+async def api_management_add_tests(request: Request):
+    """Add several tests in one confirmed save (all-or-nothing)."""
+    import json as _json
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    try:
+        data = await request.json()
+        pid = int(data.get("patient_id"))
+        test_ids = []
+        for x in (data.get("test_ids") or []):
+            if int(x) not in test_ids:
+                test_ids.append(int(x))
+        reason = " ".join(str(data.get("reason") or "").split())[:500]
+        if not test_ids or len(test_ids) > 60:
+            return _json_err("Select at least one test.")
+    except Exception:
+        return _json_err("Invalid request.")
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT COALESCE(is_cancelled,0) FROM patients WHERE id=?", (pid,))
+        patient = cur.fetchone()
+        if not patient:
+            conn.rollback(); return _json_err("Patient not found.", 404)
+        if patient[0]:
+            conn.rollback(); return _json_err("This registration is cancelled.")
+        _ensure_management_audit(cur)
+        now_iso = now_colombo().isoformat(timespec="seconds")
+        added, total = [], 0.0
+        for test_id in test_ids:
+            cur.execute("SELECT id,test_name,COALESCE(price,0) AS price FROM tests WHERE id=?", (test_id,))
+            test = cur.fetchone()
+            if not test:
+                conn.rollback(); return _json_err("A selected test no longer exists. Refresh and try again.", 404)
+            cur.execute("SELECT 1 FROM patient_assigned_tests WHERE patient_id=? AND test_id=? LIMIT 1", (pid, test_id))
+            if cur.fetchone():
+                conn.rollback(); return _json_err(f"{test['test_name']} is already on this bill. Refresh and try again.")
+            cur.execute("INSERT INTO patient_assigned_tests (patient_id,test_id,assigned_date) VALUES (?,?,?)", (pid, test_id, now_iso))
+            cur.execute("INSERT INTO patient_test_management_audit (patient_id,action,test_id,test_name,reason,snapshot_json,performed_by,performed_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (pid, "ADD_TEST", test_id, test["test_name"], reason, _json.dumps({"price": _money(test["price"])}), _billing_user(request), now_iso))
+            added.append(test["test_name"]); total += _money(test["price"])
+        conn.commit()
+        bill = _mgmt_bill(cur, pid); bill["can_cancel"] = _billing_can_cancel(request)
+        bill["changed"] = {"action": "add", "tests": added, "price": _money(total)}
+        return bill
+    except Exception as e:
+        conn.rollback()
+        return _json_err(f"Could not add tests: {e}", 500)
+    finally:
+        conn.close()
+
+
+@app.post("/api/management/remove-test")
+async def api_management_remove_test(request: Request):
+    import json as _json
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to manage bills and tests."}, status_code=403)
+    try:
+        data = await request.json()
+        pid, row_id = int(data.get("patient_id")), int(data.get("row_id"))
+        reason = " ".join(str(data.get("reason") or "").split())[:500]
+        if not reason:
+            return _json_err("A reason is required before removing a test.")
+    except Exception:
+        return _json_err("Invalid request.")
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT COALESCE(is_cancelled,0) FROM patients WHERE id=?", (pid,))
+        patient = cur.fetchone()
+        if not patient:
+            conn.rollback(); return _json_err("Patient not found.", 404)
+        if patient[0]:
+            conn.rollback(); return _json_err("This registration is cancelled.")
+        cur.execute("SELECT pat.*,t.test_name,COALESCE(pat.price_override,t.price,0) AS eff_price FROM patient_assigned_tests pat JOIN tests t ON t.id=pat.test_id WHERE pat.id=? AND pat.patient_id=?", (row_id, pid))
+        target = cur.fetchone()
+        if not target:
+            conn.rollback(); return _json_err("Assigned test not found.", 404)
+        snap = dict(target)
+        if row_id in _mgmt_lock_map(cur, pid):
+            conn.rollback(); return _json_err("This test has a saved result or verification. It cannot be removed.")
+        cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outsource_orders'")
+        has_out = bool(cur.fetchone())
+        if has_out:
+            cur.execute("SELECT status FROM outsource_orders WHERE patient_id=? AND test_id=? LIMIT 1", (pid, snap.get("test_id")))
+            out_order = cur.fetchone()
+            if out_order and str(out_order[0] or '').strip().lower() in ("sent", "received"):
+                conn.rollback(); return _json_err("This test has already been sent to or received from an external laboratory. Resolve the Out Lab order before removing it.")
+        cur.execute("SELECT COUNT(*) FROM patient_assigned_tests WHERE patient_id=?", (pid,))
+        if int(cur.fetchone()[0] or 0) <= 1:
+            conn.rollback(); return _json_err("A registration must retain at least one test. Use Cancel Registration to cancel the full visit.")
+        now_iso = now_colombo().isoformat(timespec="seconds")
+        _ensure_management_audit(cur)
+        cur.execute("INSERT INTO patient_test_management_audit (patient_id,action,test_id,test_name,reason,snapshot_json,performed_by,performed_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (pid, "REMOVE_TEST", snap.get("test_id"), snap.get("test_name"), reason, _json.dumps(snap, default=str, ensure_ascii=False), _billing_user(request), now_iso))
+        cur.execute("DELETE FROM patient_assigned_tests WHERE id=? AND patient_id=?", (row_id, pid))
+        if has_out:
+            # An un-sent out-lab draft for this test would otherwise be left behind.
+            cur.execute("DELETE FROM outsource_orders WHERE patient_id=? AND test_id=?", (pid, snap.get("test_id")))
+        conn.commit()
+        bill = _mgmt_bill(cur, pid); bill["can_cancel"] = _billing_can_cancel(request)
+        bill["changed"] = {"action": "remove", "test": snap.get("test_name"), "price": _money(snap.get("eff_price"))}
+        return bill
+    except Exception as e:
+        conn.rollback()
+        return _json_err(f"Could not remove test: {e}", 500)
+    finally:
+        conn.close()
+
+
+@app.post("/api/management/cancel/{pid}")
+async def api_management_cancel_registration(pid: int, request: Request):
+    import json as _json
+    if not _management_allowed(request):
+        return JSONResponse({"ok": False, "error": "You do not have permission to cancel registrations."}, status_code=403)
+    try:
+        data = await request.json()
+        reason = " ".join(str(data.get("reason") or "").split())[:500]
+        if not reason:
+            return _json_err("A cancellation reason is required.")
+    except Exception:
+        return _json_err("Invalid request.")
+    conn, cur = _billing_conn()
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT id,manual_bill_no,COALESCE(is_cancelled,0) AS is_cancelled FROM patients WHERE id=?", (pid,))
+        patient = cur.fetchone()
+        if not patient:
+            conn.rollback(); return _json_err("Patient not found.", 404)
+        if patient["is_cancelled"]:
+            conn.rollback(); return _json_err("This registration is already cancelled.")
+        _ensure_management_audit(cur)
+        _ensure_billing_tables(cur)
+        cur.execute("SELECT COALESCE(SUM(CASE WHEN kind='refund' THEN -amount ELSE amount END),0) FROM bill_payments WHERE patient_id=?", (pid,))
+        paid = _money(cur.fetchone()[0])
+        cur.execute("UPDATE patients SET is_cancelled=1 WHERE id=?", (pid,))
+        cur.execute("SELECT patient_id FROM bill_accounts WHERE patient_id=?", (pid,))
+        if cur.fetchone():
+            cur.execute("UPDATE bill_accounts SET cancel_reason=?,cancelled_by=?,cancelled_at=? WHERE patient_id=?",
+                        (reason,_billing_user(request),now_colombo().isoformat(timespec="seconds"),pid))
+        else:
+            cur.execute("INSERT INTO bill_accounts (patient_id,cancel_reason,cancelled_by,cancelled_at) VALUES (?,?,?,?)",
+                        (pid,reason,_billing_user(request),now_colombo().isoformat(timespec="seconds")))
+        cur.execute("INSERT INTO patient_test_management_audit (patient_id,action,reason,snapshot_json,performed_by,performed_at) VALUES (?,?,?,?,?,?)",
+                    (pid,"CANCEL_REGISTRATION",reason,_json.dumps({"patient_id":pid,"manual_bill_no":patient["manual_bill_no"],"net_paid_before_refund":paid},ensure_ascii=False),_billing_user(request),now_colombo().isoformat(timespec="seconds")))
+        if paid > 0.005:
+            cur.execute("SELECT method FROM bill_payments WHERE patient_id=? AND kind='payment' ORDER BY id DESC LIMIT 1", (pid,))
+            last_method = cur.fetchone()
+            cur.execute("INSERT INTO bill_payments (patient_id,kind,amount,method,remarks,cashier,paid_at) VALUES (?,'refund',?,?,?,?,?)",
+                        (pid,paid,(last_method[0] if last_method and last_method[0] else "Cash"),f"Refund on cancelled registration: {reason}",_billing_user(request),now_colombo().isoformat(timespec="seconds")))
+        conn.commit()
+        return {"ok":True,"message":"Registration cancelled successfully."}
+    except Exception as e:
+        conn.rollback()
+        return _json_err(f"Could not cancel registration: {e}",500)
+    finally:
+        conn.close()
 
 
 # ---------------------------- JSON API -----------------------------
@@ -11338,7 +15283,8 @@ def billing_whatsapp(pid: int, request: Request):
     if not b["wa_phone"]:
         return HTMLResponse("<h3>This patient has no valid phone number for WhatsApp.</h3>"
                             "<p>Add a mobile number in the patient details and try again.</p>", status_code=400)
-    return _wa_open_response(request, b["wa_phone"], _bill_whatsapp_text(b))
+    return RedirectResponse(url=f"https://wa.me/{b['wa_phone']}?text={quote(_bill_whatsapp_text(b), safe='')}",
+                            status_code=302)
 
 
 # ---------------------------- RECEIPT ------------------------------
@@ -11466,7 +15412,7 @@ async def save_test_results(request: Request):
         p_row = cursor.fetchone()
         if p_row and bool(p_row["is_cancelled"]):
             conn.close()
-            return render_cancelled_bill_page(f"MED-{patient_id:04d}")
+            return render_cancelled_bill_page(f"{REF_PREFIX}-{patient_id:04d}")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS patient_parameter_results (
@@ -11550,14 +15496,6 @@ async def save_test_results(request: Request):
                 except Exception:
                     pass
 
-        # Persist the "Hide ABST" toggle (only sent by culture/sensitivity test forms).
-        if form_data.get("abst_toggle_present"):
-            try:
-                cursor.execute("UPDATE patient_assigned_tests SET hide_abst = ? WHERE patient_id = ? AND test_id = ?",
-                               (1 if form_data.get("hide_abst") else 0, patient_id, int(form_data.get("test_id"))))
-            except Exception:
-                pass
-
         # Calculate all derived parameters after the manual inputs are saved.
         # If this request contains several tests, calculate each affected test.
         affected_test_ids = set()
@@ -11570,6 +15508,11 @@ async def save_test_results(request: Request):
                     except ValueError:
                         pass
         for affected_test_id in affected_test_ids:
+            if form_data.get(f"auto_calc_present_{affected_test_id}"):
+                _auto_off = not form_data.get(f"auto_calc_{affected_test_id}")
+                set_auto_calc_off(cursor, patient_id, affected_test_id, _auto_off)
+                if _auto_off:
+                    save_manual_calculated_values(cursor, patient_id, affected_test_id, form_data)
             calculate_and_save_derived_results(cursor, patient_id, affected_test_id)
 
         for affected_test_id in affected_test_ids:
@@ -11579,257 +15522,19 @@ async def save_test_results(request: Request):
         conn.commit()
         conn.close()
         
-        saved_test_id = form_data.get("test_id")
-        redirect_suffix = f"&test_id={quote(str(saved_test_id))}" if saved_test_id else ""
-        return RedirectResponse(url=f"/patient-results/{patient_id}?updated=results_saved{redirect_suffix}", status_code=303)
+        active_test_id = form_data.get("active_test_id")
+        try:
+            active_test_id = int(active_test_id) if active_test_id else None
+        except (TypeError, ValueError):
+            active_test_id = None
+        redirect_url = f"/patient-results/{patient_id}?updated=results_saved"
+        if active_test_id:
+            redirect_url += f"&active_test_id={active_test_id}"
+        return RedirectResponse(url=redirect_url, status_code=303)
         
     except Exception as e:
         return HTMLResponse(content=f"<h3>Error saving: {str(e)}</h3>", status_code=500)
     
-# -------------------------------------------------------------
-# ABST visibility (instant toggle) + one-click WhatsApp report share
-# Additive routes only - no existing function is changed by these.
-# -------------------------------------------------------------
-@app.post("/set-abst-visibility/{patient_id}/{test_id}")
-async def set_abst_visibility(patient_id: int, test_id: int, request: Request):
-    """Saves the 'Hide ABST' flag immediately (works even when the test is locked)."""
-    if not user_can(request, "can_edit_results"):
-        return HTMLResponse("forbidden", status_code=403)
-    form_data = await request.form()
-    flag = 1 if str(form_data.get("hide", "0")) == "1" else 0
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        try:
-            cursor.execute("ALTER TABLE patient_assigned_tests ADD COLUMN hide_abst INTEGER DEFAULT 0")
-            conn.commit()
-        except Exception:
-            pass
-        cursor.execute("UPDATE patient_assigned_tests SET hide_abst = ? WHERE patient_id = ? AND test_id = ?",
-                       (flag, patient_id, test_id))
-        conn.commit()
-    finally:
-        conn.close()
-    return HTMLResponse("ok")
-
-
-@app.post("/set-critical/{patient_id}/{test_id}")
-async def set_critical(patient_id: int, test_id: int, request: Request):
-    """Saves the critical-result flag + short wording instantly (works even when locked)."""
-    if not user_can(request, "can_edit_results"):
-        return HTMLResponse("forbidden", status_code=403)
-    form_data = await request.form()
-    flag = 1 if str(form_data.get("flag", "0")) == "1" else 0
-    note = re.sub(r"\s+", " ", str(form_data.get("note", "") or "")).strip()[:120]
-    show_doc = 0 if str(form_data.get("doc", "1")) == "0" else 1
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        for col, ddl in (("is_critical", "INTEGER DEFAULT 0"), ("critical_note", "TEXT"), ("critical_show_doctor", "INTEGER DEFAULT 1")):
-            try:
-                cursor.execute(f"ALTER TABLE patient_assigned_tests ADD COLUMN {col} {ddl}")
-                conn.commit()
-            except Exception:
-                pass
-        cursor.execute("UPDATE patient_assigned_tests SET is_critical = ?, critical_note = ?, critical_show_doctor = ? WHERE patient_id = ? AND test_id = ?",
-                       (flag, note, show_doc, patient_id, test_id))
-        conn.commit()
-    finally:
-        conn.close()
-    return HTMLResponse("ok")
-
-
-def _wa_open_response(request: Request, number: str, message: str):
-    """Open WhatsApp with a ready message.
-    On Android phones that have BOTH normal WhatsApp and WhatsApp Business, a plain
-    wa.me link goes to Business. Here we send an Android intent that is pinned to the
-    NORMAL WhatsApp package (com.whatsapp). If normal WhatsApp is not installed, or on
-    PC / iPhone, it falls back to the usual wa.me link."""
-    text = quote(message, safe="")
-    if number:
-        web_url = f"https://wa.me/{number}?text={text}"
-        phone_q = f"phone={number}&"
-    else:
-        web_url = f"https://api.whatsapp.com/send?text={text}"
-        phone_q = ""
-    ua = (request.headers.get("user-agent") or "").lower()
-    if "android" in ua:
-        intent_url = (
-            f"intent://send?{phone_q}text={text}"
-            f"#Intent;scheme=whatsapp;package=com.whatsapp;"
-            f"S.browser_fallback_url={quote(web_url, safe='')};end"
-        )
-        esc_intent = html.escape(intent_url, quote=True)
-        esc_web = html.escape(web_url, quote=True)
-        page = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Opening WhatsApp...</title></head>
-<body style="font-family:Arial,sans-serif;text-align:center;padding:40px 16px;">
-<p style="font-size:16px;color:#334155;">Opening WhatsApp...</p>
-<p><a id="go" href="{esc_intent}" style="display:inline-block;background:#25D366;color:#fff;
-padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:bold;">Open WhatsApp</a></p>
-<p style="margin-top:18px;"><a href="{esc_web}" style="color:#64748b;font-size:13px;">Open with default app instead</a></p>
-<p style="margin-top:18px;"><a href="javascript:history.back()" style="color:#64748b;font-size:13px;">&larr; Back</a></p>
-<script>setTimeout(function(){{ window.location.href = document.getElementById('go').href; }}, 150);</script>
-</body></html>"""
-        return HTMLResponse(page)
-    return RedirectResponse(url=web_url, status_code=303)
-
-
-def _wa_phone_digits(raw_phone: str) -> str:
-    """Sri Lankan style number -> international digits for wa.me ('' if unusable)."""
-    digits = re.sub(r"\D", "", str(raw_phone or ""))
-    if digits.startswith("00"):
-        digits = digits[2:]
-    if digits.startswith("94") and len(digits) == 11:
-        return digits
-    if digits.startswith("0") and len(digits) == 10:
-        return "94" + digits[1:]
-    if len(digits) == 9:
-        return "94" + digits
-    return digits if len(digits) >= 10 else ""
-
-
-def _wa_greeting(title: str, name: str) -> str:
-    """Polite Sri Lankan-style salutation: 'Dear Mr. Silva,' / 'Dear Sir/Madam,'."""
-    title = str(title or "").strip()
-    name = str(name or "").strip()
-    who = f"{title} {name}".strip()
-    return f"Dear {who}," if who else "Dear Sir/Madam,"
-
-
-@app.get("/whatsapp-share/{patient_id}/{test_id}")
-def whatsapp_share_report(patient_id: int, test_id: int, request: Request):
-    """Opens WhatsApp with a ready message + secure link to this report.
-    The link is the public report page, which always shows the lab letterhead."""
-    token = _get_or_create_report_qr_token(patient_id, test_id)
-    if not token:
-        return HTMLResponse("<h3 style='font-family:Arial'>Could not create the report link. Make sure this test is assigned to the patient.</h3>", status_code=404)
-
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
-        row = cursor.fetchone()
-    finally:
-        conn.close()
-    if not row:
-        return HTMLResponse("<h3 style='font-family:Arial'>Patient not found.</h3>", status_code=404)
-    p = dict(row)
-    p_name = str(p.get("name") or p.get("patient_name") or p.get("full_name") or "").strip()
-    p_title = str(p.get("title") or p.get("salutation") or "").strip()
-    p_phone = p.get("phone") or p.get("telephone") or p.get("mobile") or ""
-
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-    report_url = f"{proto}://{host}/public-report/{token}"
-
-    greet = _wa_greeting(p_title, p_name)
-    message = (
-        f"{greet}\n\n"
-        f"Your test report from Medistar Medical Laboratory is now ready.\n"
-        f"You can view and download your report using this secure link:\n"
-        f"\U0001F517 {report_url}\n\n"
-        f"Thank you for choosing Medistar Medical Laboratory.\n"
-        f"Best regards,\nMedistar Medical Laboratory"
-    )
-    number = _wa_phone_digits(p_phone)
-    return _wa_open_response(request, number, message)
-
-
-@app.get("/whatsapp-share-multi/{patient_id}")
-def whatsapp_share_multi(patient_id: int, request: Request, tests: str = ""):
-    """One WhatsApp message containing a secure (letterhead) link for every selected
-    report of the patient. ?tests=1,2,3 = chosen tests; no value = all saved tests."""
-    wanted = []
-    for part in str(tests or "").split(","):
-        part = part.strip()
-        if part.isdigit():
-            wanted.append(int(part))
-
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
-        prow = cursor.fetchone()
-        if not prow:
-            return HTMLResponse("<h3 style='font-family:Arial'>Patient not found.</h3>", status_code=404)
-        try:
-            cursor.execute("""
-                SELECT pat.test_id, pat.result,
-                       COALESCE(t.test_name, tt.test_name, 'Test') AS test_name
-                FROM patient_assigned_tests pat
-                LEFT JOIN tests t ON pat.test_id = t.id
-                LEFT JOIN test_types tt ON pat.test_id = tt.id
-                WHERE pat.patient_id = ?
-                ORDER BY pat.id
-            """, (patient_id,))
-            assigned = cursor.fetchall()
-        except Exception:
-            cursor.execute("""
-                SELECT pat.test_id, pat.result, COALESCE(t.test_name, 'Test') AS test_name
-                FROM patient_assigned_tests pat
-                LEFT JOIN tests t ON pat.test_id = t.id
-                WHERE pat.patient_id = ?
-                ORDER BY pat.id
-            """, (patient_id,))
-            assigned = cursor.fetchall()
-
-        chosen = []
-        seen = set()
-        for r in assigned:
-            tid = r["test_id"]
-            if tid in seen:
-                continue
-            if wanted:
-                if tid not in wanted:
-                    continue
-            else:
-                # no explicit list -> only tests that already have saved results
-                saved = bool(r["result"] and str(r["result"]).strip())
-                if not saved:
-                    try:
-                        cursor.execute("SELECT COUNT(*) FROM patient_parameter_results WHERE patient_id = ? AND test_id = ?", (patient_id, tid))
-                        saved = cursor.fetchone()[0] > 0
-                    except Exception:
-                        saved = False
-                if not saved:
-                    continue
-            seen.add(tid)
-            chosen.append((tid, str(r["test_name"] or "Test").strip()))
-    finally:
-        conn.close()
-
-    if not chosen:
-        return HTMLResponse("<h3 style='font-family:Arial'>No saved reports found to send for this patient.</h3>", status_code=404)
-
-    p = dict(prow)
-    p_name = str(p.get("name") or p.get("patient_name") or p.get("full_name") or "").strip()
-    p_title = str(p.get("title") or p.get("salutation") or "").strip()
-    p_phone = p.get("phone") or p.get("telephone") or p.get("mobile") or ""
-
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-
-    bundle = _get_or_create_bundle_token(patient_id)
-    if not bundle:
-        return HTMLResponse("<h3 style='font-family:Arial'>Could not create the report link.</h3>", status_code=404)
-    all_url = f"{proto}://{host}/public-report/all/{bundle}"
-
-    greet = _wa_greeting(p_title, p_name)
-    plural = len(chosen) > 1
-    message = (
-        f"{greet}\n\n"
-        f"Your test {'reports' if plural else 'report'} from Medistar Medical Laboratory {'are' if plural else 'is'} now ready.\n"
-        f"You can view and download {'all your reports' if plural else 'your report'} using this single secure link:\n"
-        f"\U0001F517 {all_url}\n\n"
-        f"Thank you for choosing Medistar Medical Laboratory.\n"
-        f"Best regards,\nMedistar Medical Laboratory"
-    )
-    number = _wa_phone_digits(p_phone)
-    return _wa_open_response(request, number, message)
-
-
 # -------------------------------------------------------------
 # PRINT REPORT ROUTE (Redirects to Report View)
 # -------------------------------------------------------------
@@ -11881,7 +15586,7 @@ def _ensure_report_qr_table(cursor) -> None:
     _REPORT_QR_TABLE_READY = True
 
 
-def _get_or_create_report_qr_token(patient_id: int, test_id: int):
+def _get_or_create_report_qr_token_once(patient_id: int, test_id: int):
     """Returns the stable QR token for a report (creating it if needed), or
     None on any problem (callers then omit the QR - fail closed)."""
     conn = None
@@ -11917,12 +15622,7 @@ def _get_or_create_report_qr_token(patient_id: int, test_id: int):
         row = cursor.fetchone()
         return row[0] if row else None
     except Exception:
-        # Still fail closed (no QR), but leave a trace so a missing QR on a
-        # printed report can be diagnosed from the server logs.
-        logging.getLogger("uvicorn.error").exception(
-            "QR token lookup/creation failed (patient=%s test=%s)", patient_id, test_id
-        )
-        return None
+        raise
     finally:
         if conn is not None:
             try:
@@ -11931,7 +15631,7 @@ def _get_or_create_report_qr_token(patient_id: int, test_id: int):
                 pass
 
 
-def _resolve_report_qr_token(token: str):
+def _resolve_report_qr_token_once(token: str):
     """token -> (patient_id, test_id) or None. Never raises."""
     if not token or not _QR_TOKEN_RE.match(token):
         return None
@@ -11947,13 +15647,35 @@ def _resolve_report_qr_token(token: str):
         row = cursor.fetchone()
         return (row[0], row[1]) if row else None
     except Exception:
-        return None
+        raise
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def _get_or_create_report_qr_token(patient_id: int, test_id: int):
+    """Same contract as before (token or None - fail closed), but a single
+    connection hiccup no longer drops the QR: the idempotent lookup/insert is
+    retried once on a fresh connection."""
+    for attempt in (1, 2):
+        try:
+            return _get_or_create_report_qr_token_once(patient_id, test_id)
+        except Exception:
+            _reset_db_connection()
+    return None
+
+
+def _resolve_report_qr_token(token: str):
+    """token -> (patient_id, test_id) or None. Never raises (retries once)."""
+    for attempt in (1, 2):
+        try:
+            return _resolve_report_qr_token_once(token)
+        except Exception:
+            _reset_db_connection()
+    return None
 
 
 def _public_message_page(title: str, message: str, status_code: int) -> HTMLResponse:
@@ -11986,6 +15708,139 @@ def _legacy_qr_notice_page() -> HTMLResponse:
     )
 
 
+
+# ---- Local QR code (no third-party request) -------------------------------
+# The report used to load its QR from api.qrserver.com (and the barcode from
+# barcode.tec-it.com). When WeasyPrint builds a PDF it must download those
+# images first, so a slow/blocked external site made report generation hang
+# for ~10s per image or print without a QR. The QR is now drawn locally as an
+# SVG data: URI. Needs the tiny pure-Python `segno` package (or `qrcode`); if
+# neither is installed it falls back to the old remote URL so nothing breaks.
+_QR_DATA_URI_CACHE = {}
+
+
+def _qr_modules(text: str):
+    try:
+        import segno
+        qr = segno.make(text, error="l", micro=False)
+        return [[bool(c) for c in row] for row in qr.matrix]
+    except Exception:
+        pass
+    try:
+        import qrcode
+        q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=0)
+        q.add_data(text)
+        q.make(fit=True)
+        return [[bool(c) for c in row] for row in q.get_matrix()]
+    except Exception:
+        return None
+
+
+def _local_qr_data_uri(text: str):
+    """SVG data: URI of a QR code for `text`, or None if no QR library exists."""
+    if text in _QR_DATA_URI_CACHE:
+        return _QR_DATA_URI_CACHE[text]
+    try:
+        mods = _qr_modules(text)
+        if not mods:
+            return None
+        n = len(mods)
+        border = 2
+        total = n + 2 * border
+        parts = []
+        for y, row in enumerate(mods):
+            x = 0
+            while x < n:
+                if row[x]:
+                    start = x
+                    while x < n and row[x]:
+                        x += 1
+                    parts.append(f"M{start + border} {y + border}h{x - start}v1h-{x - start}z")
+                else:
+                    x += 1
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" '
+            f'width="120" height="120" shape-rendering="crispEdges">'
+            f'<rect width="{total}" height="{total}" fill="#fff"/>'
+            f'<path fill="#000" d="{"".join(parts)}"/></svg>'
+        )
+        uri = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("ascii")).decode("ascii")
+        if len(_QR_DATA_URI_CACHE) > 500:
+            _QR_DATA_URI_CACHE.clear()
+        _QR_DATA_URI_CACHE[text] = uri
+        return uri
+    except Exception:
+        return None
+
+
+_SIG_DATA_URI_CACHE = {}
+
+
+def _signature_src(fallback_url: str) -> str:
+    """signature.png as a data: URI (cached by file mtime), else fallback_url.
+    The empty margins around the ink are trimmed and a plain white background
+    is made transparent, so the signature size / position settings act on the
+    signature itself and not on a big empty canvas."""
+    try:
+        fpath = os.path.join(BASE_DIR, "signature.png")
+        if not os.path.isfile(fpath):
+            return fallback_url
+        mt = os.path.getmtime(fpath)
+        hit = _SIG_DATA_URI_CACHE.get("v")
+        if hit and hit[0] == mt:
+            return hit[1]
+        raw = None
+        try:
+            import io
+            from PIL import Image, ImageChops
+            im = Image.open(fpath).convert("RGBA")
+            r, g, b_, al = im.split()
+            mn = ImageChops.darker(ImageChops.darker(r, g), b_)
+            soft = mn.point(lambda v: 255 if v < 200 else (max(0, (235 - v) * 255 // 35) if v < 235 else 0))
+            al = ImageChops.multiply(al, soft)
+            im.putalpha(al)
+            box = al.point(lambda v: 255 if v > 24 else 0).getbbox()
+            if box:
+                pad = 4
+                box = (max(0, box[0] - pad), max(0, box[1] - pad),
+                       min(im.width, box[2] + pad), min(im.height, box[3] + pad))
+                im = im.crop(box)
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                raw = buf.getvalue()
+        except Exception:
+            raw = None
+        if raw is None:
+            with open(fpath, "rb") as fh:
+                raw = fh.read()
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        _SIG_DATA_URI_CACHE["v"] = (mt, uri)
+        return uri
+    except Exception:
+        return fallback_url
+
+
+def _inline_own_report_images(html_text: str, base_url: str) -> str:
+    """For PDF output only: embed this app's own letterhead/signature images as
+    data: URIs instead of letting WeasyPrint download them from our own public
+    URL (an extra network round trip back to ourselves that can time out or
+    fail). Works on every WeasyPrint version; any problem simply leaves the
+    HTML untouched."""
+    try:
+        prefix = str(base_url).rstrip("/")
+        for name in ("letterhead.png", "signature.png", "logo.png", "bg-lab.png"):
+            url = f"{prefix}/{name}"
+            if url in html_text:
+                fpath = os.path.join(BASE_DIR, name)
+                if os.path.isfile(fpath):
+                    with open(fpath, "rb") as fh:
+                        data_uri = "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
+                    html_text = html_text.replace(url, data_uri)
+    except Exception:
+        pass
+    return html_text
+
+
 def _report_pdf_response(patient_id: int, test_id: int, request: Request,
                          public: bool, fallback_url: str, public_report_layout: bool = False):
     """Render the existing report HTML to a PDF. The report builder stays the
@@ -12010,7 +15865,8 @@ def _report_pdf_response(patient_id: int, test_id: int, request: Request,
     else:
         return report_html
     try:
-        pdf_bytes = HTML(string=html_text, base_url=str(request.base_url)).write_pdf()
+        pdf_bytes = HTML(string=_inline_own_report_images(html_text, str(request.base_url)),
+                         base_url=str(request.base_url)).write_pdf()
     except Exception as exc:
         return HTMLResponse(content=f"<h3>Unable to generate PDF: {html.escape(str(exc))}</h3>", status_code=500)
 
@@ -12094,12 +15950,18 @@ def _build_public_report_html(patient_id: int, test_id: int, request: Request):
     Only used by the two /public-report/{token} routes."""
     built = _build_report_html(patient_id, test_id, request, letterhead=1, public=True)
     if isinstance(built, str):
-        ref_no = f"MED-{patient_id:04d}"
+        ref_no = f"{REF_PREFIX}-{patient_id:04d}"
         remote = f"https://barcode.tec-it.com/barcode.ashx?data={ref_no}&code=Code128&dpi=96&hidehrt=true"
         local = _code128b_data_uri(ref_no)
         if local and remote in built:
             built = built.replace(remote, local, 1)
     return built
+
+
+def _wa_greeting(title: str, name: str) -> str:
+    """Polite Sri Lankan-style salutation: 'Dear Mr. Silva,' / 'Dear Sir/Madam,'."""
+    who = f"{str(title or '').strip()} {str(name or '').strip()}".strip()
+    return f"Dear {who}," if who else "Dear Sir/Madam,"
 
 
 _BUNDLE_TABLE_READY = False
@@ -12170,6 +16032,40 @@ def _resolve_bundle_token(token: str):
                 pass
 
 
+
+# Shared JS for the public report pages: one click = file saved directly.
+# 1) fetch the server PDF and save it as a blob (no navigation, no new tab)
+# 2) if the server cannot build a PDF (e.g. WeasyPrint missing) fall back to
+#    in-browser PDF generation so the patient still gets a real file.
+_PUBLIC_DL_JS = """
+<script>
+function prSave(blob, name){
+  var u = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = u; a.download = name || 'Report.pdf';
+  document.body.appendChild(a); a.click();
+  setTimeout(function(){ try{ URL.revokeObjectURL(u); a.remove(); }catch(e){} }, 5000);
+}
+function prDl(a, localFn){
+  if (a.getAttribute('data-busy')) return false;
+  a.setAttribute('data-busy', '1');
+  var old = a.innerHTML;
+  a.innerHTML = '&#8987; Preparing PDF...';
+  var done = function(){ a.removeAttribute('data-busy'); a.innerHTML = old; };
+  fetch(a.getAttribute('href'), {credentials: 'omit', cache: 'no-store'}).then(function(r){
+    var ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (!r.ok || ct.indexOf('application/pdf') < 0) throw new Error('nopdf');
+    var m = /filename="?([^";]+)"?/i.exec(r.headers.get('content-disposition') || '');
+    return r.blob().then(function(b){ prSave(b, m ? m[1] : 'Report.pdf'); done(); });
+  }).catch(function(){
+    done();
+    if (localFn) { localFn(); }
+    else { window.location.href = a.getAttribute('data-fallback') || a.getAttribute('href'); }
+  });
+  return false;
+}
+</script>
+"""
+
 @app.get("/public-report/all/{bundle_token}", response_class=HTMLResponse)
 def public_report_bundle(bundle_token: str, request: Request):
     """Public page listing ALL saved reports of one patient (single WhatsApp link)."""
@@ -12189,45 +16085,34 @@ def public_report_bundle(bundle_token: str, request: Request):
         prow = cursor.fetchone()
         if not prow:
             return invalid()
-        pd = dict(prow)
+        pd = dict(zip([d[0] for d in cursor.description], prow))
         if str(pd.get("is_cancelled") or "0").strip().lower() in ("1", "true", "yes"):
             return invalid()
         p_name = str(pd.get("name") or pd.get("patient_name") or pd.get("full_name") or "").strip()
         p_title = str(pd.get("title") or pd.get("salutation") or "").strip()
-        try:
-            cursor.execute("""
-                SELECT pat.test_id, pat.result,
-                       COALESCE(t.test_name, tt.test_name, 'Test') AS test_name
-                FROM patient_assigned_tests pat
-                LEFT JOIN tests t ON pat.test_id = t.id
-                LEFT JOIN test_types tt ON pat.test_id = tt.id
-                WHERE pat.patient_id = ? ORDER BY pat.id
-            """, (patient_id,))
-            assigned = cursor.fetchall()
-        except Exception:
-            cursor.execute("""
-                SELECT pat.test_id, pat.result, COALESCE(t.test_name, 'Test') AS test_name
-                FROM patient_assigned_tests pat
-                LEFT JOIN tests t ON pat.test_id = t.id
-                WHERE pat.patient_id = ? ORDER BY pat.id
-            """, (patient_id,))
-            assigned = cursor.fetchall()
+        cursor.execute("""
+            SELECT pat.test_id, pat.result, COALESCE(t.test_name, 'Test') AS test_name
+            FROM patient_assigned_tests pat
+            LEFT JOIN tests t ON pat.test_id = t.id
+            WHERE pat.patient_id = ? ORDER BY pat.id
+        """, (patient_id,))
+        assigned = cursor.fetchall()
         chosen, seen = [], set()
         for r in assigned:
-            tid = r["test_id"]
+            tid = r[0]
             if tid in seen:
                 continue
-            saved = bool(r["result"] and str(r["result"]).strip())
+            saved = bool(r[1] and str(r[1]).strip())
             if not saved:
                 try:
-                    cursor.execute("SELECT COUNT(*) FROM patient_parameter_results WHERE patient_id = ? AND test_id = ?", (patient_id, tid))
-                    saved = cursor.fetchone()[0] > 0
+                    cursor.execute("SELECT 1 FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? AND TRIM(COALESCE(result_value, '')) <> '' LIMIT 1", (patient_id, tid))
+                    saved = cursor.fetchone() is not None
                 except Exception:
                     saved = False
             if not saved:
                 continue
             seen.add(tid)
-            chosen.append((tid, str(r["test_name"] or "Test").strip()))
+            chosen.append((tid, str(r[2] or "Test").strip()))
     finally:
         conn.close()
 
@@ -12240,8 +16125,8 @@ def public_report_bundle(bundle_token: str, request: Request):
         cards.append(
             f'''<section class="rep">
             <div class="rep-head">{html.escape(tname)}</div>
-            <div class="rep-box"><iframe id="fr-{len(cards)}" class="rep-frame" src="/public-report/{st}?embed=1" title="{html.escape(tname, quote=True)}" scrolling="no" loading="eager"></iframe></div>
-            <div class="rep-dl"><button type="button" onclick="dlFrame('fr-{len(cards)}','/public-report/{st}/download?server=1')">&#128196; Download PDF &ndash; {html.escape(tname)}</button></div>
+            <div class="rep-box"><iframe class="rep-frame" src="/public-report/{st}?embed=1" title="{html.escape(tname, quote=True)}" scrolling="no" loading="eager"></iframe></div>
+            <div class="rep-dl"><a href="/public-report/{st}/download" download data-fallback="/public-report/{st}?autodl=1" onclick="return prDl(this)">&#128196; Download PDF &ndash; {html.escape(tname)}</a></div>
             </section>'''
         )
     if not cards:
@@ -12263,13 +16148,14 @@ body{{font-family:Arial,sans-serif;background:#e9eef7;color:#1b2559;margin:0;pad
 .rep-box{{width:100%;overflow:hidden;position:relative;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,.08);}}
 .rep-frame{{width:794px;border:0;background:#fff;display:block;height:1123px;transform-origin:top left;}}
 .rep-dl{{text-align:center;margin-top:10px;}}
-.rep-dl a,.rep-dl button{{display:inline-block;background:#0f4c81;color:#fff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:bold;font-size:14px;border:0;cursor:pointer;}}
+.rep-dl a{{display:inline-block;background:#0f4c81;color:#fff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:bold;font-size:14px;}}
 </style></head>
 <body><div class="wrap">
 <div class="top"><h2>MEDISTAR MEDICAL LABORATORY</h2>
 <p>{('Reports for ' + who + ' &mdash; ') if who else ''}{len(cards)} report{'s' if len(cards) != 1 else ''}</p></div>
 {''.join(cards)}
 </div>
+{_PUBLIC_DL_JS}
 <script>
 var W=794;
 function fit(f){{try{{var d=f.contentDocument;if(!d)return;var box=f.parentNode;
@@ -12284,18 +16170,13 @@ document.querySelectorAll('.rep-frame').forEach(function(f){{
   f.addEventListener('load',function(){{fit(f);setTimeout(function(){{fit(f);}},400);setTimeout(function(){{fit(f);}},1500);}});
 }});
 window.addEventListener('resize',function(){{document.querySelectorAll('.rep-frame').forEach(fit);}});
-function dlFrame(id,fallback){{
-  var f=document.getElementById(id);
-  try{{ if(f&&f.contentWindow&&typeof f.contentWindow.downloadReportPdf==='function'){{ f.contentWindow.downloadReportPdf(); return; }} }}catch(e){{}}
-  window.location.href=fallback;
-}}
 </script>
 </body></html>"""
     return HTMLResponse(page, headers=dict(PUBLIC_REPORT_HEADERS))
 
 
 @app.get("/public-report/{token}", response_class=HTMLResponse)
-def public_report_view(token: str, request: Request, embed: int = 0):
+def public_report_view(token: str, request: Request, embed: int = 0, autodl: int = 0):
     """Public, unauthenticated, READ-ONLY view of exactly one report, reached
     from the QR code. Access = possession of the random token. It ignores any
     cookies, sets none, and exposes no staff controls or other patient data."""
@@ -12335,53 +16216,40 @@ def public_report_view(token: str, request: Request, embed: int = 0):
     )
     public_bar = f"""
     <div class="public-bar">
-        <button type="button" onclick="downloadReportPdf()" style="display:inline-block;background:#0f4c81;color:#fff;padding:11px 24px;border-radius:8px;border:none;font-weight:bold;font-size:14px;cursor:pointer;margin:2px 4px;">&#128196; Download PDF</button>
+        <a href="/public-report/{safe_token}/download" download onclick="return prDl(this, prLocalPdf)" style="display:inline-block;background:#0f4c81;color:#fff;padding:11px 24px;border-radius:8px;text-decoration:none;font-weight:bold;font-size:14px;margin:2px 4px;">&#128196; Download PDF</a>
         <button type="button" onclick="window.print()" style="display:inline-block;background:#0f172a;color:#fff;padding:11px 24px;border-radius:8px;border:none;font-weight:bold;font-size:14px;cursor:pointer;margin:2px 4px;">&#128424; Print</button>
-        <div id="pr-status" style="font-size:12px;color:#64748b;margin-top:4px;min-height:14px;"></div>
     </div>
     """
-    # Direct, in-page PDF download (no navigation). The server route is only the fallback.
-    pdf_script = """<script>
-(function(){
-  var LIB="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js";
-  var FALLBACK="__FALLBACK__", FILE="__FILE__";
-  function status(m){var e=document.getElementById('pr-status');if(e)e.textContent=m;}
-  function load(ok,fail){
-    if(window.html2pdf){ok();return;}
-    var s=document.createElement('script');s.src=LIB;s.onload=ok;s.onerror=fail;document.head.appendChild(s);
-  }
-  window.downloadReportPdf=function(){
-    var el=document.querySelector('.report-page');
-    if(!el){window.location.href=FALLBACK;return;}
-    status('Preparing PDF...');
-    load(function(){
-      try{
-        window.scrollTo(0,0);
-        html2pdf().set({margin:0,filename:FILE,image:{type:'jpeg',quality:0.98},
-          html2canvas:{scale:2,useCORS:true,scrollX:0,scrollY:0},
-          jsPDF:{unit:'mm',format:'a4',orientation:'portrait'}})
-        .from(el).save()
-        .then(function(){status('');})
-        .catch(function(){status('');window.location.href=FALLBACK;});
-      }catch(e){status('');window.location.href=FALLBACK;}
-    },function(){status('');window.location.href=FALLBACK;});
-  };
-})();
-</script>""".replace("__FALLBACK__", f"/public-report/{safe_token}/download?server=1").replace(
-        "__FILE__", f"Report_MED-{patient_id:04d}-{test_id}.pdf")
-    public_bar = public_bar + pdf_script
+
+    local_pdf_js = ""
+    autodl_js = "window.addEventListener('load', function(){ setTimeout(prLocalPdf, 700); });" if autodl else ""
+    if not embed:
+        local_pdf_js = _PUBLIC_DL_JS + f"""
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<script>
+function prLocalPdf(){{
+  var el = document.querySelector('.report-page') || document.body;
+  html2pdf().set({{
+    margin: 0, filename: 'Report_{REF_PREFIX}-{patient_id:04d}_{test_id}.pdf',
+    image: {{type: 'jpeg', quality: 0.98}},
+    html2canvas: {{scale: 2, useCORS: true}},
+    jsPDF: {{unit: 'mm', format: 'a4', orientation: 'portrait'}}
+  }}).from(el).save();
+}}
+{autodl_js}
+</script>
+"""
+        public_bar = public_bar + local_pdf_js
 
     if embed:
-        # Shown inside the "all reports" page: no bottom bar, no extra padding.
-        # (keeps only the PDF script so the parent page's button can call it)
-        public_bar = pdf_script
+        public_bar = ""
         head_css = head_css.replace(
             "body{padding-bottom:76px !important;}",
             "body{padding:0 !important;margin:0 !important;background:#fff !important;}"
             ".report-page{box-shadow:none !important;margin:0 !important;}",
         )
-    if not embed:
-        # A4-width report: let phones scale the whole page to fit the screen.
+    else:
         head_css = '<meta name="viewport" content="width=840">' + head_css
     if "</head>" in built:
         built = built.replace("</head>", head_css + "</head>", 1)
@@ -12408,7 +16276,7 @@ def public_report_download(token: str, request: Request):
     patient_id, test_id = target
     return _report_pdf_response(
         patient_id, test_id, request, public=True,
-        fallback_url=f"/public-report/{token}",
+        fallback_url=f"/public-report/{token}?autodl=1",
         public_report_layout=True,
     )
 
@@ -12418,6 +16286,147 @@ def public_report_download(token: str, request: Request):
 # Uses the new, additive-only `share_links` table (see init_db). Does not
 # alter report_view/report_download or any existing table - it only maps
 # a random, unguessable token to an existing (patient_id, test_id) pair.
+
+@app.get("/whatsapp-share/{patient_id}/{test_id}")
+def whatsapp_share_report(patient_id: int, test_id: int, request: Request):
+    """One-click WhatsApp share from the result-entry pages. Re-uses the
+    report's secure public link (/public-report/<token>), which always shows
+    the official letterhead, and opens WhatsApp with the message pre-filled
+    (addressed to the patient's phone number when one is on file)."""
+    if not (user_can(request, "can_edit_results") or user_can(request, "can_view_reports")
+            or user_can(request, "reports") or user_can(request, "share_reports")):
+        return render_locked_page("Share Reports")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
+        p_row = cursor.fetchone()
+        if not p_row:
+            return HTMLResponse("<h3>Patient not found!</h3>", status_code=404)
+        p_cols = [desc[0] for desc in cursor.description]
+        patient = dict(zip(p_cols, p_row))
+        if bool(patient.get("is_cancelled")):
+            return render_cancelled_bill_page(f"{REF_PREFIX}-{patient_id:04d}")
+
+        cursor.execute("SELECT result FROM patient_assigned_tests WHERE patient_id = ? AND test_id = ? LIMIT 1",
+                       (patient_id, test_id))
+        a_row = cursor.fetchone()
+        has_main = bool(a_row and a_row[0] and str(a_row[0]).strip())
+        cursor.execute(
+            "SELECT 1 FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? "
+            "AND TRIM(COALESCE(result_value, '')) <> '' LIMIT 1", (patient_id, test_id))
+        has_param = cursor.fetchone() is not None
+    finally:
+        conn.close()
+
+    if not (has_main or has_param):
+        return HTMLResponse(
+            "<h3 style='font-family:Arial;text-align:center;margin-top:60px;'>Please save the results first, then share the report.</h3>",
+            status_code=400)
+
+    token = _get_or_create_report_qr_token(patient_id, test_id)
+    if not token:
+        return HTMLResponse("<h3>Could not create the report link.</h3>", status_code=500)
+
+    report_url = f"{_public_base_url(request)}/public-report/{token}"
+    greet = _wa_greeting(patient.get("title"), patient.get("name"))
+    message = (
+        f"{greet}\n\n"
+        f"Your test report from Medistar Medical Laboratory is now ready.\n"
+        f"You can view and download your report using this secure link:\n"
+        f"🔗 {report_url}\n\n"
+        f"Thank you for choosing Medistar Medical Laboratory.\n"
+        f"Best regards,\nMedistar Medical Laboratory"
+    )
+    phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
+    wa_url = "https://api.whatsapp.com/send?" + (f"phone={phone}&" if phone else "") + f"text={quote(message)}"
+    return RedirectResponse(url=wa_url, status_code=303)
+
+
+@app.get("/whatsapp-share-multi/{patient_id}")
+def whatsapp_share_multi(patient_id: int, request: Request, tests: str = ""):
+    """One WhatsApp message with a secure (letterhead) link for every selected report
+    of the patient. ?tests=1,2,3 = chosen tests; no value = all tests with saved results."""
+    if not (user_can(request, "can_edit_results") or user_can(request, "can_view_reports")
+            or user_can(request, "reports") or user_can(request, "share_reports")):
+        return render_locked_page("Share Reports")
+
+    wanted = []
+    for part in str(tests or "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            wanted.append(int(part))
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    chosen = []
+    try:
+        cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
+        p_row = cursor.fetchone()
+        if not p_row:
+            return HTMLResponse("<h3>Patient not found!</h3>", status_code=404)
+        p_cols = [desc[0] for desc in cursor.description]
+        patient = dict(zip(p_cols, p_row))
+        if bool(patient.get("is_cancelled")):
+            return render_cancelled_bill_page(f"{REF_PREFIX}-{patient_id:04d}")
+
+        cursor.execute("""
+            SELECT pat.test_id, pat.result, COALESCE(t.test_name, 'Test') AS test_name
+            FROM patient_assigned_tests pat
+            LEFT JOIN tests t ON pat.test_id = t.id
+            WHERE pat.patient_id = ?
+            ORDER BY pat.id
+        """, (patient_id,))
+        assigned = cursor.fetchall()
+
+        seen = set()
+        for r in assigned:
+            tid, main_res, tname = r[0], r[1], r[2]
+            if tid in seen:
+                continue
+            if wanted:
+                if tid not in wanted:
+                    continue
+            else:
+                saved = bool(main_res and str(main_res).strip())
+                if not saved:
+                    cursor.execute(
+                        "SELECT 1 FROM patient_parameter_results WHERE patient_id = ? AND test_id = ? "
+                        "AND TRIM(COALESCE(result_value, '')) <> '' LIMIT 1", (patient_id, tid))
+                    saved = cursor.fetchone() is not None
+                if not saved:
+                    continue
+            seen.add(tid)
+            chosen.append((tid, str(tname or "Test").strip()))
+    finally:
+        conn.close()
+
+    if not chosen:
+        return HTMLResponse(
+            "<h3 style='font-family:Arial;text-align:center;margin-top:60px;'>No saved reports found. Please save the results first, then share.</h3>",
+            status_code=400)
+
+    base = _public_base_url(request)
+    bundle = _get_or_create_bundle_token(patient_id)
+    if not bundle:
+        return HTMLResponse("<h3>Could not create the report link.</h3>", status_code=500)
+    all_url = f"{base}/public-report/all/{bundle}"
+
+    greet = _wa_greeting(patient.get("title"), patient.get("name"))
+    plural = len(chosen) > 1
+    message = (
+        f"{greet}\n\n"
+        f"Your test {'reports' if plural else 'report'} from Medistar Medical Laboratory {'are' if plural else 'is'} now ready.\n"
+        f"You can view and download {'all your reports' if plural else 'your report'} using this single secure link:\n"
+        f"\U0001F517 {all_url}\n\n"
+        f"Thank you for choosing Medistar Medical Laboratory.\n"
+        f"Best regards,\nMedistar Medical Laboratory"
+    )
+    phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
+    wa_url = "https://api.whatsapp.com/send?" + (f"phone={phone}&" if phone else "") + f"text={quote(message)}"
+    return RedirectResponse(url=wa_url, status_code=303)
+
 
 @app.get("/share-reports", response_class=HTMLResponse)
 def share_reports_page(request: Request, q: str = ""):
@@ -12475,7 +16484,7 @@ def share_reports_page(request: Request, q: str = ""):
     recent = cursor.fetchall()
     conn.close()
 
-    base_url = str(request.base_url).rstrip("/")
+    base_url = _public_base_url(request)
     recent_rows_html = ""
     for token, p_id, t_id, created_at, p_name, t_name in recent:
         share_url = f"{base_url}/shared-report/{token}"
@@ -12534,6 +16543,7 @@ def share_reports_page(request: Request, q: str = ""):
             .search-box button {{ background: #0f4c81; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: bold; cursor: pointer; }}
             table {{ width: 100%; border-collapse: collapse; }}
             th {{ text-align: left; padding: 10px; background: #f1f5f9; font-size: 13px; color: #334155; }}
+            {_STD_PAGE_CSS}
         </style>
     </head>
     <body>
@@ -12618,8 +16628,8 @@ def shared_report_view(token: str, request: Request):
         return HTMLResponse("<h2 style='font-family:Arial; text-align:center; margin-top:80px; color:#e74c3c;'>This report link is invalid or has expired.</h2>", status_code=404)
 
     patient_id, test_id = row[0], row[1]
-    lab_no = f"MED-{patient_id:04d}"
-    inner_report = _build_report_html(patient_id, test_id, request, public=True)
+    lab_no = f"{REF_PREFIX}-{patient_id:04d}"
+    inner_report = _build_report_html(patient_id, test_id, request, letterhead=1, public=True)
     if isinstance(inner_report, HTMLResponse):
         inner_html = inner_report.body.decode("utf-8")
     elif isinstance(inner_report, str):
@@ -12716,6 +16726,7 @@ def shared_report_download(token: str, request: Request):
     return _report_pdf_response(
         patient_id, test_id, request, public=True,
         fallback_url=f"/shared-report/{token}",
+        public_report_layout=True,
     )
 
 
@@ -12730,198 +16741,415 @@ def print_settings_page(request: Request, saved: int = 0):
 
     s = get_print_settings()
     success_banner = (
-        '<div style="background:#dcfce7; color:#166534; padding:10px 16px; border-radius:8px; margin-bottom:18px; font-weight:600; font-size:14px;">'
+        '<div class="banner">'
         '<i class="fa-solid fa-circle-check"></i> Print settings saved. New reports will use these values immediately.'
         '</div>'
     ) if saved else ""
 
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Print Layout Settings</title>
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            body {{ font-family: Arial, sans-serif; background: #f4f7fb; padding: 30px; margin: 0; }}
-            .container {{ max-width: 700px; margin: auto; }}
-            .card {{ background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); }}
-            h2 {{ color: #0f4c81; margin-top: 0; }}
-            .back-link {{ display: inline-block; margin-bottom: 15px; color: #0f4c81; text-decoration: none; font-weight: bold; }}
-            .field-row {{ display: flex; gap: 18px; margin-bottom: 18px; }}
-            .field {{ flex: 1; }}
-            .field label {{ display: block; font-size: 13px; font-weight: 700; color: #334155; margin-bottom: 6px; }}
-            .field .hint {{ font-size: 11px; color: #94a3b8; font-weight: 400; display: block; margin-top: 3px; }}
-            .field input[type="number"] {{ width: 100%; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
-            .toggle-row {{ display: flex; align-items: center; gap: 10px; margin-bottom: 20px; padding: 12px; background: #f8fafc; border-radius: 8px; }}
-            .save-btn {{ background: #0f4c81; color: white; border: none; padding: 11px 26px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 14px; }}
-            .reset-link {{ margin-left: 14px; color: #64748b; font-size: 13px; text-decoration: none; }}
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
-            <div class="card">
-                <h2><i class="fa-solid fa-sliders"></i> Print Layout Settings</h2>
-                <p style="color:#64748b; font-size:13px; margin-top:-8px;">
-                    Adjust how printed/PDF lab reports look, without touching any code. Changes apply to every report immediately.
-                </p>
-                {success_banner}
-                <form action="/print-settings" method="post">
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Table Row Padding (px)</label>
-                            <input type="number" name="row_padding_px" min="0" max="15" step="1" value="{s['row_padding_px']}">
-                            <span class="hint">Vertical spacing inside each result row. Higher = less squeezed.</span>
-                        </div>
-                        <div class="field">
-                            <label>Line Height</label>
-                            <input type="number" name="line_height" min="1.0" max="2.0" step="0.05" value="{s['line_height']}">
-                            <span class="hint">Space between wrapped lines of text within a row.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Base Font Size (px)</label>
-                            <input type="number" name="base_font_size_px" min="7" max="16" step="1" value="{s['base_font_size_px']}">
-                            <span class="hint">Test parameter & result text size.</span>
-                        </div>
-                        <div class="field">
-                            <label>Header Font Size (px)</label>
-                            <input type="number" name="header_font_size_px" min="7" max="16" step="1" value="{s['header_font_size_px']}">
-                            <span class="hint">Column header text size (Investigation, Result, etc).</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Footer Bottom Gap (px)</label>
-                            <input type="number" name="footer_gap_px" min="0" max="60" step="1" value="{s['footer_gap_px']}">
-                            <span class="hint">Space above the QR/signature footer block.</span>
-                        </div>
-                        <div class="field">
-                            <label>Page Side Margins (mm)</label>
-                            <input type="number" name="page_side_margin_mm" min="5" max="30" step="1" value="{s['page_side_margin_mm']}">
-                            <span class="hint">Left/right printable margin (top space is fixed for the letterhead zone).</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Patient Box Font Size (px)</label>
-                            <input type="number" name="patient_box_font_size_px" min="7" max="16" step="1" value="{s['patient_box_font_size_px']}">
-                            <span class="hint">Text size for Name, Age, Reference No, etc.</span>
-                        </div>
-                        <div class="field">
-                            <label>Patient Box Padding (px)</label>
-                            <input type="number" name="patient_box_padding_px" min="0" max="15" step="1" value="{s['patient_box_padding_px']}">
-                            <span class="hint">Vertical spacing inside the patient details box.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>MLT Signature Font Size (px)</label>
-                            <input type="number" name="mlt_signature_font_size_px" min="6" max="20" step="1" value="{s['mlt_signature_font_size_px']}">
-                            <span class="hint">Size of the signed technologist's name under the signature image.</span>
-                        </div>
-                        <div class="field">
-                            <label>MLT Details Font Size (px)</label>
-                            <input type="number" name="mlt_details_font_size_px" min="6" max="20" step="1" value="{s['mlt_details_font_size_px']}">
-                            <span class="hint">Size of the designation and registration number lines below the name.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Test Category Note / Interpretation Font Size (px)</label>
-                            <input type="number" name="category_note_font_size" min="6" max="20" step="1" value="{s['category_note_font_size']}">
-                            <span class="hint">Size of Test Category Notes and interpretation/guideline text on reports.</span>
-                        </div>
-                        <div class="field"></div>
-                    </div>
-                    <div class="toggle-row">
-                        <input type="checkbox" id="show_printed_on" name="show_printed_on" value="1" {"checked" if s.get('show_printed_on', 1) else ""} style="width:18px; height:18px;">
-                        <label for="show_printed_on" style="margin:0; font-size:14px;">Show “Printed on” date/time on reports</label>
-                    </div>
-                    <div class="toggle-row">
-                        <input type="checkbox" id="default_letterhead" name="default_letterhead" value="1" {"checked" if s['default_letterhead'] else ""} style="width:18px; height:18px;">
-                        <label for="default_letterhead" style="margin:0; font-size:14px;">Show digital letterhead by default when opening a report</label>
-                    </div>
+    return _render_print_settings_page(s, success_banner)
 
-                    <h3 style="color:#0f4c81; font-size:15px; margin:26px 0 4px 0; border-top:1px solid #e2e8f0; padding-top:18px;">
-                        ✍️ MLT Signature Fine-Tuning
-                    </h3>
-                    <p style="color:#64748b; font-size:12px; margin-top:-2px;">
-                        Fine-tune the signature image's position and size on the report - no CSS editing needed. Negative values are allowed (e.g. -50 to +50).
-                    </p>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Signature Margin Top (px)</label>
-                            <input type="number" name="sig_margin_top_px" min="-50" max="50" step="1" value="{s['sig_margin_top_px']}">
-                            <span class="hint">Positive = nudge down, negative = nudge up.</span>
-                        </div>
-                        <div class="field">
-                            <label>Signature Margin Bottom (px)</label>
-                            <input type="number" name="sig_margin_bottom_px" min="-50" max="50" step="1" value="{s['sig_margin_bottom_px']}">
-                            <span class="hint">Use negative values like -30px to reduce the gap between the signature image and the name/details text below it.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Signature Margin Left (px)</label>
-                            <input type="number" name="sig_margin_left_px" min="-50" max="50" step="1" value="{s['sig_margin_left_px']}">
-                            <span class="hint">Positive = nudge right, negative = nudge left.</span>
-                        </div>
-                        <div class="field">
-                            <label>Signature Margin Right (px)</label>
-                            <input type="number" name="sig_margin_right_px" min="-50" max="50" step="1" value="{s['sig_margin_right_px']}">
-                            <span class="hint">Extra space reserved to the right of the signature image.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Signature Height (px)</label>
-                            <input type="number" name="sig_img_height_px" min="20" max="200" step="1" value="{s['sig_img_height_px']}">
-                            <span class="hint">Scales the signature image's rendered height (width adjusts proportionally via object-fit: contain).</span>
-                        </div>
-                        <div class="field"></div>
-                    </div>
 
-                    <h3 style="color:#0f4c81; font-size:15px; margin:26px 0 4px 0; border-top:1px solid #e2e8f0; padding-top:18px;">
-                        <i class="fa-solid fa-arrows-up-down-left-right"></i> FIA Graph Box Position
-                    </h3>
-                    <p style="color:#64748b; font-size:12px; margin-top:-2px;">
-                        Fine-tune nudges (in px) for the HbA1c/FIA gauge box on the report - no CSS editing needed. All default to 0 (no change from the current position).
-                    </p>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Margin Top (px)</label>
-                            <input type="number" name="fia_margin_top_px" min="-50" max="100" step="1" value="{s['fia_margin_top_px']}">
-                            <span class="hint">Positive = nudge down, negative = nudge up.</span>
-                        </div>
-                        <div class="field">
-                            <label>Margin Bottom (px)</label>
-                            <input type="number" name="fia_margin_bottom_px" min="-50" max="100" step="1" value="{s['fia_margin_bottom_px']}">
-                            <span class="hint">Extra space reserved below the graph box.</span>
-                        </div>
-                    </div>
-                    <div class="field-row">
-                        <div class="field">
-                            <label>Margin Left (px)</label>
-                            <input type="number" name="fia_margin_left_px" min="-100" max="100" step="1" value="{s['fia_margin_left_px']}">
-                            <span class="hint">Positive = nudge right, negative = nudge left.</span>
-                        </div>
-                        <div class="field">
-                            <label>Margin Right (px)</label>
-                            <input type="number" name="fia_margin_right_px" min="-50" max="100" step="1" value="{s['fia_margin_right_px']}">
-                            <span class="hint">Extra space reserved to the right of the graph box (pulls it left from the page edge).</span>
-                        </div>
-                    </div>
+def _ps_field(s, name, label, hint, lo, hi, step):
+    d = DEFAULT_PRINT_SETTINGS[name]
+    return (
+        '<div class="fld"><label for="f_%s">%s</label>'
+        '<input type="number" id="f_%s" name="%s" min="%s" max="%s" step="%s" value="%s" data-default="%s" data-ps="1">'
+        '<span class="hint">%s</span></div>'
+    ) % (name, label, name, name, lo, hi, step, html.escape(str(s[name])), d, hint)
 
-                    <button type="submit" class="save-btn"><i class="fa-solid fa-check"></i> Save Settings</button>
-                    <a href="/print-settings-reset" class="reset-link" onclick="return confirm('Reset all print settings to defaults?');">Reset to defaults</a>
-                </form>
-            </div>
+
+def _ps_text(s, name, label, maxlen):
+    return (
+        '<div class="fld wide"><label for="f_%s">%s</label>'
+        '<input type="text" id="f_%s" name="%s" maxlength="%d" value="%s" data-default="%s" data-ps="1"></div>'
+    ) % (name, label, name, name, maxlen,
+         html.escape(str(s.get(name) or ""), quote=True),
+         html.escape(str(DEFAULT_PRINT_SETTINGS[name]), quote=True))
+
+
+def _ps_select(s, name, label, options):
+    cur = str(s.get(name, DEFAULT_PRINT_SETTINGS[name]))
+    opts = "".join('<option value="%s"%s>%s</option>' % (v, " selected" if v == cur else "", t) for v, t in options)
+    return ('<div class="fld"><label for="f_%s">%s</label><select id="f_%s" name="%s" data-default="%s" data-ps="1">%s</select></div>'
+            % (name, label, name, name, DEFAULT_PRINT_SETTINGS[name], opts))
+
+
+def _ps_toggle(s, name, label, icon):
+    on = "checked" if s.get(name, DEFAULT_PRINT_SETTINGS[name]) else ""
+    return (
+        '<label class="tgl"><input type="checkbox" id="f_%s" name="%s" value="1" %s data-default="%d" data-ps="1">'
+        '<span class="sw"></span><span class="tx"><i class="fa-solid %s"></i> %s</span></label>'
+    ) % (name, name, on, DEFAULT_PRINT_SETTINGS[name], icon, label)
+
+
+def _render_print_settings_page(s, success_banner):
+    F = lambda *a: _ps_field(s, *a)
+    cards = []
+
+    def card(icon, title, sub, body):
+        cards.append(
+            '<section class="pcard"><header><span class="ic"><i class="fa-solid %s"></i></span>'
+            '<div><h3>%s</h3><p>%s</p></div>'
+            '<button type="button" class="mini" onclick="resetCard(this)" title="Restore this card to defaults">'
+            '<i class="fa-solid fa-rotate-left"></i></button></header><div class="body">%s</div></section>'
+            % (icon, title, sub, body))
+
+    card("fa-table-list", "Table &amp; Text", "Result rows and text sizes",
+         F("row_padding_px", "Row Padding (px)", "Vertical space in each result row", 0, 15, 1) +
+         F("line_height", "Line Height", "Space between wrapped lines", 1.0, 2.0, 0.05) +
+         F("base_font_size_px", "Base Font Size (px)", "Parameter and result text", 7, 16, 1) +
+         F("header_font_size_px", "Header Font Size (px)", "Investigation / Result / Unit headings", 7, 16, 1))
+    card("fa-up-down", "Report Position &amp; Barcode", "Move the whole report up/down, barcode size",
+         F("report_shift_y_mm", "Move Report Up / Down (mm)", "+ moves down, - moves up (report content only - letterhead stays fixed)", -30, 30, 0.5) +
+         F("barcode_width_px", "Barcode Length (px)", "Longer = wider barcode", 80, 600, 5) +
+         F("barcode_height_px", "Barcode Height (px)", "Lower = flatter barcode", 8, 60, 1) +
+         F("printed_on_shift_y_mm", "Move &ldquo;Printed on&rdquo; Up / Down (mm)", "+ moves up, - moves down (only the Printed on line, bottom-left of the page)", -4, 40, 0.5))
+    card("fa-arrows-up-down", "Section Position (Up / Down)", "Move each part of the report up or down on its own",
+         F("patient_box_shift_y_mm", "Patient Box Up / Down (mm)", "+ moves down, - moves up (patient details box only)", -30, 30, 0.5) +
+         F("test_title_shift_y_mm", "Test Category Name Up / Down (mm)", "+ moves down, - moves up. The category name AND everything below it (column headings, parameters, notes, footer) move together", -30, 30, 0.5) +
+         F("table_header_shift_y_mm", "Column Headings Up / Down (mm)", "+ moves down, - moves up. The column heading row AND everything below it (parameters, notes, footer) move together", -30, 30, 0.5) +
+         F("table_rows_shift_y_mm", "Test Parameters Up / Down (mm)", "+ moves down, - moves up. The parameter rows AND everything below them (notes, footer) move together; the column headings stay", -30, 30, 0.5))
+    card("fa-note-sticky", "Description Box", "Test Category description / notes under the results",
+         _ps_toggle(s, "note_show", "Show description box on report", "fa-eye") +
+         F("category_note_font_size", "Font Size (px)", "Text and table text inside the box", 6, 20, 1) +
+         F("note_line_height", "Line Height", "Space between lines in the box", 1.0, 2.0, 0.05) +
+         _ps_select(s, "note_text_align", "Text Alignment", (("left", "Left"), ("center", "Center"), ("right", "Right"), ("justify", "Justify"))) +
+         F("note_margin_top_px", "Margin Top (px)", "Gap between results and the box", -30, 60, 1) +
+         F("note_margin_bottom_px", "Margin Bottom (px)", "Gap below the box", -30, 60, 1) +
+         F("note_margin_left_px", "Margin Left (px)", "Indent from the left", -30, 60, 1) +
+         F("note_margin_right_px", "Margin Right (px)", "Indent from the right", -30, 60, 1) +
+         F("note_padding_px", "Inner Padding (px)", "Space inside the box edge", 0, 20, 1) +
+         F("note_table_cell_padding_px", "Table Cell Padding (px)", "For tables typed inside the description", 0, 10, 1) +
+         _ps_toggle(s, "note_bold", "Bold text", "fa-bold") +
+         _ps_toggle(s, "note_border", "Draw a border around the box", "fa-border-all"))
+    card("fa-id-card", "Patient Box &amp; Page", "Patient details, margins, footer space",
+         F("patient_box_font_size_px", "Patient Box Font (px)", "Name, age, reference no", 7, 16, 1) +
+         F("patient_box_padding_px", "Patient Box Padding (px)", "Vertical space inside the box", 0, 15, 1) +
+         F("page_side_margin_mm", "Page Side Margins (mm)", "Left and right printable margin", 5, 30, 1) +
+         F("footer_gap_px", "Footer Gap (px)", "Space above the QR / signature footer", 0, 60, 1))
+    card("fa-user-doctor", "MLT Details", "Name, designation, registration",
+         F("mlt_signature_font_size_px", "Name Font Size (px)", "Technologist name under signature", 6, 20, 1) +
+         F("mlt_details_font_size_px", "Details Font Size (px)", "Designation and reg. no lines", 6, 20, 1) +
+         _ps_text(s, "mlt_name", "MLT Name", 80) +
+         _ps_text(s, "mlt_designation", "MLT Designation", 80) +
+         _ps_text(s, "mlt_reg_no", "Registration No (e.g. SLMC No 1234)", 60))
+    card("fa-signature", "Signature Fine-Tune", "Position and size of the signature image",
+         F("sig_margin_top_px", "Margin Top (px)", "+ down, - up", -400, 400, 1) +
+         F("sig_margin_bottom_px", "Margin Bottom (px)", "Negative pulls the name closer", -50, 50, 1) +
+         F("sig_margin_left_px", "Margin Left (px)", "+ right, - left", -400, 400, 1) +
+         F("sig_margin_right_px", "Margin Right (px)", "Extra space on the right", -50, 50, 1) +
+         F("sig_img_height_px", "Image Height (px)", "Width follows automatically", 20, 1000, 1))
+    card("fa-chart-simple", "FIA Graph Position", "HbA1c / FIA gauge box nudges",
+         F("fia_margin_top_px", "Margin Top (px)", "+ down, - up", -50, 100, 1) +
+         F("fia_margin_bottom_px", "Margin Bottom (px)", "Space below the graph", -50, 100, 1) +
+         F("fia_margin_left_px", "Margin Left (px)", "+ right, - left", -100, 100, 1) +
+         F("fia_margin_right_px", "Margin Right (px)", "Pulls the graph left from the edge", -50, 100, 1))
+    card("fa-toggle-on", "Show / Hide", "What appears on the report",
+         _ps_toggle(s, "show_printed_on", "Show &ldquo;Printed on&rdquo; date/time", "fa-clock") +
+         _ps_toggle(s, "show_mlt_signature", "Signature on Letterhead print", "fa-signature") +
+         _ps_toggle(s, "show_mlt_signature_normal", "Signature on Normal print", "fa-signature") +
+         _ps_toggle(s, "show_mlt_details", "Show MLT name, designation &amp; reg. no", "fa-id-badge") +
+         _ps_toggle(s, "default_letterhead", "Digital letterhead by default", "fa-file-lines"))
+
+    samples = []
+    try:
+        _c = get_db_connection()
+        _cur = _c.cursor()
+        _cur.execute("""
+            SELECT pat.patient_id, pat.test_id, COALESCE(p.name, ''), COALESCE(NULLIF(t.test_code, ''), t.test_name, 'Test')
+            FROM patient_assigned_tests pat
+            JOIN patients p ON p.id = pat.patient_id
+            JOIN tests t ON t.id = pat.test_id
+            WHERE COALESCE(p.is_cancelled, 0) = 0
+              AND EXISTS (SELECT 1 FROM patient_parameter_results r WHERE r.patient_id = pat.patient_id AND r.test_id = pat.test_id)
+            ORDER BY pat.id DESC LIMIT 12
+        """)
+        samples = [{"p": int(r[0]), "t": int(r[1]), "n": str(r[2])[:24], "c": str(r[3])[:14]} for r in _cur.fetchall()]
+        _c.close()
+    except Exception:
+        samples = []
+    page = _PS_PAGE_TEMPLATE
+    page = page.replace("__BANNER__", success_banner)
+    page = page.replace("__CARDS__", "\n".join(cards))
+    page = page.replace("__SAMPLES__", __import__("json").dumps(samples).replace("</", "<\\/"))
+    return HTMLResponse(page)
+
+
+_PS_PAGE_TEMPLATE = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Print Layout Settings</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<style>
+.ps{--p:var(--primary,#0d47a1);--c:var(--card,#fff);--tx:var(--text,#1e293b);--mu:var(--muted,#64748b);--bd:var(--border,#e3eaf6);--soft:var(--primary-soft,rgba(13,71,161,.08));color:var(--tx);max-width:1180px;}
+.ps *{box-sizing:border-box;}
+.ps .back{display:inline-block;margin-bottom:8px;color:var(--p);text-decoration:none;font-weight:700;font-size:13px;}
+.ps .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;}
+.ps .top h1{margin:0;font-size:18px;color:var(--p);display:flex;align-items:center;gap:8px;}
+.ps .top p{margin:0;color:var(--mu);font-size:12.5px;flex:1;min-width:240px;}
+.ps .banner{background:#e8f5e9;color:#166534;border:1px solid #bbf7d0;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-weight:600;font-size:13px;}
+.presets{display:flex;gap:6px;flex-wrap:wrap;align-items:center;}
+.presets span{font-size:12px;font-weight:700;color:var(--mu);}
+.pbtn{height:30px;border:1px solid var(--bd);border-radius:8px;padding:0 12px;font-weight:700;font-size:12px;cursor:pointer;color:var(--tx);background:var(--c);font-family:inherit;}
+.pbtn:hover{background:var(--soft);}
+.ps-layout{display:grid;grid-template-columns:minmax(0,1fr) 440px;gap:14px;align-items:start;}
+@media(max-width:1100px){.ps-layout{grid-template-columns:1fr;}}
+.grid{display:grid;grid-template-columns:1fr;gap:12px;}
+.pcard{background:var(--c);border-radius:12px;border:1px solid var(--bd);box-shadow:0 2px 10px rgba(13,71,161,.06);overflow:hidden;}
+.pcard header{display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--soft);border-bottom:1px solid var(--bd);color:var(--p);}
+.pcard header h3{margin:0;font-size:13.5px;font-weight:800;}
+.pcard header p{margin:0;font-size:11.5px;color:var(--mu);}
+.pcard header>div{flex:1;}
+.ic{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:13px;background:var(--p);color:#fff;}
+.mini{border:1px solid var(--bd);width:28px;height:28px;border-radius:8px;cursor:pointer;color:var(--mu);background:var(--c);}
+.mini:hover{background:var(--soft);color:var(--p);}
+.body{padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px 12px;}
+.fld label{display:block;font-size:11.5px;font-weight:800;color:var(--tx);margin-bottom:3px;}
+.fld input,.fld select{width:100%;height:32px;padding:0 9px;border:1px solid var(--bd);border-radius:8px;font-size:13px;background:var(--c);color:var(--tx);outline:none;font-family:inherit;}
+.fld input:focus,.fld select:focus{border-color:var(--p);box-shadow:0 0 0 3px var(--soft);}
+.fld select.chg,.fld input.chg{border-left:3px solid #f59e0b;}
+.fld input.bad{border-color:#ef4444;background:#fff5f5;}
+.fld.wide,.tgl{grid-column:1/-1;}
+.hint{display:block;font-size:10.5px;color:var(--mu);margin-top:2px;line-height:1.25;}
+.tgl{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:8px;cursor:pointer;background:var(--soft);}
+.tgl input{display:none;}
+.sw{width:34px;height:19px;border-radius:99px;background:#cbd5e1;position:relative;flex:none;transition:.15s;}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:.15s;}
+.tgl input:checked+.sw{background:#16a34a;}
+.tgl input:checked+.sw::after{left:17px;}
+.tx{font-size:12.5px;font-weight:600;color:var(--tx);}
+.ps-side{position:sticky;top:8px;}
+.side-card{background:var(--c);border:1px solid var(--bd);border-radius:12px;padding:10px;box-shadow:0 2px 10px rgba(13,71,161,.06);}
+.side-top{display:flex;gap:6px;align-items:center;margin-bottom:8px;flex-wrap:wrap;}
+.side-top select{height:30px;border:1px solid var(--bd);border-radius:8px;background:var(--c);color:var(--tx);font-size:12px;padding:0 8px;flex:1;min-width:140px;font-family:inherit;}
+.seg{display:inline-flex;border:1px solid var(--bd);border-radius:8px;overflow:hidden;}
+.seg button{border:0;background:var(--c);color:var(--tx);height:30px;padding:0 10px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;}
+.seg button.on{background:var(--p);color:#fff;}
+.side-note{font-size:11px;color:var(--mu);margin:6px 2px 0;}
+.ifstage{background:#cbd5e1;border-radius:8px;overflow:hidden;position:relative;}
+.ifstage iframe{border:0;background:#fff;transform-origin:0 0;position:absolute;left:0;top:0;width:794px;height:1123px;}
+.stage{background:#cbd5e1;border-radius:8px;padding:12px;display:flex;justify-content:center;}
+#sheet{width:420px;height:594px;background:#fff;position:relative;box-shadow:0 14px 26px rgba(15,23,42,.35),0 2px 0 #fff inset;
+ font-family:'Courier New',Courier,monospace;color:#000;overflow:hidden;}
+#sheet .lh{position:absolute;left:0;right:0;top:0;height:76px;background:repeating-linear-gradient(45deg,#eef2f7,#eef2f7 6px,#f8fafc 6px,#f8fafc 12px);
+ color:#94a3b8;font-size:9px;display:flex;align-items:center;justify-content:center;font-family:'Segoe UI',Arial;}
+#sheet .in{position:absolute;top:76px;bottom:20px;left:30px;right:30px;display:flex;flex-direction:column;}
+#sheet .pt{border:0;margin-bottom:6px;}
+#sheet .pt div{padding:2px 4px;}
+#sheet table{border-collapse:collapse;width:100%;}
+#sheet th{border-top:1px solid #000;border-bottom:1px solid #000;text-align:left;}
+#sheet #pv_note{font-size:6px;margin-top:5px;}
+#sheet #pv_nt{border:1px solid #666;margin:3px 0;}
+#sheet #pv_nt td{border:1px solid #666;padding:3px 6px;}
+#sheet .end{text-align:center;font-size:7px;font-weight:700;margin:5px 0;letter-spacing:.7px;}
+#sheet .ft{margin-top:auto;}
+#sheet .bs{display:flex;justify-content:space-between;align-items:flex-end;}
+#sheet .qr{width:38px;height:38px;border:2px dashed #475569;font-size:7px;display:flex;align-items:center;justify-content:center;}
+#sheet .sg{text-align:center;}
+#sheet .sgi{background:#dbeafe;border:1px dashed #3b82f6;margin:0 auto;font-size:7px;display:flex;align-items:center;justify-content:center;width:70px;}
+#sheet .fia{border:1px dashed #a855f7;color:#7e22ce;font-size:7px;text-align:center;padding:3px;margin-top:4px;}
+#sheet .po{position:absolute;left:30px;bottom:10px;text-align:left;font-weight:400;font-size:6px;}
+
+.bar{position:sticky;bottom:0;z-index:20;display:flex;justify-content:center;gap:12px;align-items:center;padding:10px;margin-top:12px;
+ background:var(--c);border:1px solid var(--bd);border-radius:12px;box-shadow:0 -4px 14px rgba(13,71,161,.08);}
+.save{border:0;border-radius:8px;height:36px;padding:0 24px;font-weight:800;font-size:14px;color:#fff;cursor:pointer;background:var(--p);font-family:inherit;}
+.save:hover{filter:brightness(1.1);}
+.reset{color:var(--mu);text-decoration:none;font-size:12.5px;font-weight:600;}
+#dirty{display:none;background:#fef3c7;color:#92400e;border-radius:99px;padding:4px 10px;font-size:12px;font-weight:700;}
+</style>
+</head>
+<body>
+<div class="ps">
+ <a href="/dashboard" class="back">&larr; Back to Dashboard</a>
+ <div class="top">
+  <h1><i class="fa-solid fa-sliders"></i> Print Layout Settings</h1>
+  <p>Adjust how printed / PDF lab reports look. The preview on the right is a real report and updates as you type; nothing changes for patients until you press Save.</p>
+  <div class="presets"><span>Presets:</span>
+   <button type="button" class="pbtn" onclick="preset('compact')">Compact</button>
+   <button type="button" class="pbtn" onclick="preset('standard')">Standard</button>
+   <button type="button" class="pbtn" onclick="preset('comfortable')">Comfortable</button>
+  </div>
+ </div>
+ __BANNER__
+ <form id="psf" action="/print-settings" method="post">
+  <div class="ps-layout">
+  <div class="grid">
+  __CARDS__
+  </div>
+  <aside class="ps-side"><div class="side-card">
+   <div class="side-top">
+    <select id="smp" title="Sample report used for the preview"></select>
+    <div class="seg"><button type="button" id="mN" class="on">Normal</button><button type="button" id="mL">Letterhead</button></div>
+    <button type="button" class="pbtn" id="pvOpen" title="Open the preview full size in a new tab"><i class="fa-solid fa-up-right-from-square"></i></button>
+   </div>
+   <div class="ifstage" id="ifStage"><iframe id="pvFrame" title="Report preview"></iframe></div>
+   <div class="side-note" id="pvNote"></div>
+   <div id="mockWrap" style="display:none">
+   <div class="stage">
+    <div id="sheet">
+     <div class="lh" id="pv_lh">LETTERHEAD AREA</div>
+     <div class="in" id="pv_in">
+      <div id="pv_bc" style="margin-left:auto;background:repeating-linear-gradient(90deg,#000 0,#000 1px,#fff 1px,#fff 3px,#000 3px,#000 4px,#fff 4px,#fff 5px);margin-bottom:4px;"></div>
+      <div class="pt" id="pv_pt"><div>Name : SAMPLE PATIENT &nbsp; Age : 45Y</div><div>Ref No : 000123 &nbsp; Date : 01/12/2026</div></div>
+      <table id="pv_tb">
+       <thead><tr><th>Investigation</th><th>Result</th><th>Unit</th><th>Ref. Range</th></tr></thead>
+       <tbody>
+        <tr><td>Total Cholesterol</td><td>182</td><td>mg/dL</td><td>&lt; 200</td></tr>
+        <tr><td>Triglycerides</td><td>150</td><td>mg/dL</td><td>&lt; 150</td></tr>
+        <tr><td>HDL Cholesterol</td><td>50</td><td>mg/dL</td><td>&gt; 40</td></tr>
+        <tr><td>LDL Cholesterol</td><td>102</td><td>mg/dL</td><td>&lt; 100</td></tr>
+        <tr><td>VLDL Cholesterol</td><td>30</td><td>mg/dL</td><td>2 - 30</td></tr>
+        <tr><td>TG / HDL Ratio</td><td>3.0</td><td>ratio</td><td>&lt; 2.0</td></tr>
+       </tbody>
+      </table>
+      <div id="pv_note"><b>Interpretation:</b> Sample description text typed in the Test Category notes box, shown under the results on the report.
+       <table id="pv_nt"><tr><td>Desirable</td><td>&lt; 200</td></tr><tr><td>High</td><td>&ge; 240</td></tr></table></div>
+      <div class="fia" id="pv_fia">FIA graph box</div>
+      <div class="end">*** END OF REPORT ***</div>
+      <div class="ft" id="pv_ft">
+       <div class="bs">
+        <div class="qr">QR</div>
+        <div class="sg">
+         <div class="sgi" id="pv_sig">signature</div>
+         <div id="pv_nm">&nbsp;</div><div id="pv_ds">&nbsp;</div>
         </div>
-    </body>
-    </html>
-    """
+       </div>
+      </div>
+     </div>
+     <div class="po" id="pv_po">Printed on: 01/12/2026 12:45 AM</div>
+    </div>
+   </div>
+   </div>
+  </div></aside>
+  </div>
+
+  <div class="bar">
+   <span id="dirty"><i class="fa-solid fa-circle-exclamation"></i> Unsaved changes</span>
+   <button type="submit" class="save"><i class="fa-solid fa-check"></i> Save Settings</button>
+   <a href="/print-settings-reset" class="reset" onclick="return confirm('Reset all print settings to defaults?');">Reset to defaults</a>
+  </div>
+ </form>
+</div>
+<script>
+(function(){
+ var form=document.getElementById('psf'), K=420/210/0.2646; /* sheet px per CSS px */
+ K=0.529;
+ var dirty=false;
+ function el(n){return form.elements[n];}
+ function num(n){var v=parseFloat(el(n).value);return isNaN(v)?parseFloat(el(n).dataset.default):v;}
+ function on(n){return el(n).checked;}
+ function clampField(i){
+  if(i.type!=='number')return;
+  var v=parseFloat(i.value),lo=parseFloat(i.min),hi=parseFloat(i.max);
+  if(isNaN(v)){i.value=i.dataset.default;v=parseFloat(i.value);}
+  i.classList.toggle('bad',v<lo||v>hi);
+  return v;
+ }
+ function render(){
+  var sh=document.getElementById('sheet'),mm=2;
+  var rp=num('row_padding_px')*K,bf=num('base_font_size_px')*K,hf=num('header_font_size_px')*K,lh=num('line_height');
+  var pf=num('patient_box_font_size_px')*K,pp=num('patient_box_padding_px')*K;
+  var inn=sh.querySelector('.in'),side=num('page_side_margin_mm')*mm;
+  var sy=num('report_shift_y_mm')*mm,lhEl=document.getElementById('pv_lh');
+  var po=document.getElementById('pv_po');po.style.left=(num('page_side_margin_mm')*mm)+'px';po.style.bottom=(Math.max(0.5,5+num('printed_on_shift_y_mm'))*mm)+'px';
+  inn.style.top=(76+sy)+'px';lhEl.style.top='0px';
+  var bc=document.getElementById('pv_bc');bc.style.width=(num('barcode_width_px')*K)+'px';bc.style.height=(num('barcode_height_px')*K)+'px';
+  inn.style.left=side+'px';inn.style.right=side+'px';
+  var tb=document.getElementById('pv_tb');
+  tb.style.fontSize=bf+'px';tb.style.lineHeight=lh;
+  [].forEach.call(tb.querySelectorAll('td'),function(c){c.style.padding=rp+'px 3px';});
+  [].forEach.call(tb.querySelectorAll('th'),function(c){c.style.padding=rp+'px 3px';c.style.fontSize=hf+'px';});
+  var pt=document.getElementById('pv_pt');pt.style.fontSize=pf+'px';
+  pt.style.position='relative';pt.style.top=(num('patient_box_shift_y_mm')*mm)+'px';
+  [].forEach.call(tb.querySelectorAll('thead th'),function(c){c.style.position='relative';c.style.top=(num('table_header_shift_y_mm')*mm)+'px';});
+  [].forEach.call(tb.querySelectorAll('tbody td'),function(c){c.style.position='relative';c.style.top=(num('table_rows_shift_y_mm')*mm)+'px';});
+  [].forEach.call(pt.children,function(c){c.style.padding=pp+'px 4px';});
+  document.getElementById('pv_ft').style.paddingTop=(num('footer_gap_px')*K)+'px';
+  var sg=document.getElementById('pv_sig');
+  sg.style.height=(num('sig_img_height_px')*K)+'px';
+  sg.style.margin=(num('sig_margin_top_px')*K)+'px '+(num('sig_margin_right_px')*K)+'px '+(num('sig_margin_bottom_px')*K)+'px '+(num('sig_margin_left_px')*K)+'px';
+  sg.style.display=on('show_mlt_signature')?'flex':'none';
+  var nm=document.getElementById('pv_nm'),ds=document.getElementById('pv_ds'),show=on('show_mlt_details');
+  nm.style.fontSize=(num('mlt_signature_font_size_px')*K)+'px';ds.style.fontSize=(num('mlt_details_font_size_px')*K)+'px';
+  nm.textContent=show?(el('mlt_name').value||'MLT Name'):' ';
+  ds.textContent=show?((el('mlt_designation').value||'')+' '+(el('mlt_reg_no').value||'')):' ';
+  var nt=document.getElementById('pv_note'),ntb=document.getElementById('pv_nt');
+  nt.style.display=on('note_show')?'block':'none';
+  nt.style.fontSize=(num('category_note_font_size')*K)+'px';nt.style.lineHeight=num('note_line_height');
+  nt.style.textAlign=el('note_text_align').value;nt.style.fontWeight=on('note_bold')?'700':'400';
+  nt.style.margin=(num('note_margin_top_px')*K)+'px '+(num('note_margin_right_px')*K)+'px '+(num('note_margin_bottom_px')*K)+'px '+(num('note_margin_left_px')*K)+'px';
+  nt.style.padding=(num('note_padding_px')*K)+'px';nt.style.border=on('note_border')?'1px solid #666':'0';
+  [].forEach.call(ntb.querySelectorAll('td'),function(c){c.style.padding=(num('note_table_cell_padding_px')*K)+'px 3px';});
+  var fia=document.getElementById('pv_fia');
+  fia.style.margin=(4+num('fia_margin_top_px')*K)+'px '+(num('fia_margin_right_px')*K)+'px '+(num('fia_margin_bottom_px')*K)+'px '+(num('fia_margin_left_px')*K)+'px';
+  var po=document.getElementById('pv_po');po.style.display=on('show_printed_on')?'block':'none';po.style.fontSize=(8.5*K)+'px';
+ }
+ function mark(){
+  [].forEach.call(form.querySelectorAll('[data-ps]'),function(i){
+   var d=i.dataset.default,cur=i.type==='checkbox'?(i.checked?'1':'0'):i.value;
+   if(i.type==='number'){cur=String(parseFloat(cur));d=String(parseFloat(d));}
+   i.classList.toggle('chg',i.type!=='checkbox'&&cur!==d);
+  });
+ }
+ form.addEventListener('input',function(e){clampField(e.target);render();mark();dirty=true;document.getElementById('dirty').style.display='inline-block';});
+ form.addEventListener('change',function(e){
+  var i=e.target;
+  if(i.type==='number'){var v=clampField(i);var lo=parseFloat(i.min),hi=parseFloat(i.max);
+   if(v<lo)i.value=lo;if(v>hi)i.value=hi;i.classList.remove('bad');}
+  render();mark();
+ });
+ form.addEventListener('submit',function(){dirty=false;});
+ window.addEventListener('beforeunload',function(e){if(dirty){e.preventDefault();e.returnValue='';}});
+ window.resetCard=function(btn){
+  var c=btn.closest('.pcard');
+  [].forEach.call(c.querySelectorAll('[data-ps]'),function(i){
+   if(i.type==='checkbox')i.checked=i.dataset.default==='1';else i.value=i.dataset.default;
+  });
+  render();mark();dirty=true;document.getElementById('dirty').style.display='inline-block';
+ };
+ var P={
+  compact:{row_padding_px:2,line_height:1.15,base_font_size_px:10,header_font_size_px:10,footer_gap_px:10},
+  standard:{row_padding_px:4,line_height:1.25,base_font_size_px:11,header_font_size_px:11,footer_gap_px:18},
+  comfortable:{row_padding_px:6,line_height:1.4,base_font_size_px:12,header_font_size_px:12,footer_gap_px:24}
+ };
+ window.preset=function(n){
+  var p=P[n];for(var k in p){el(k).value=p[k];}
+  render();mark();dirty=true;document.getElementById('dirty').style.display='inline-block';
+ };
+ render();mark();
+ /* ---- real-report live preview ---- */
+ var SAMPLES=__SAMPLES__, mode=0, tmr=null, frame=document.getElementById('pvFrame'), stg=document.getElementById('ifStage'), smp=document.getElementById('smp');
+ function pvUrl(){
+  var v=smp.value.split('-'), qs=new URLSearchParams(), fd=new FormData(form);
+  fd.forEach(function(val,k){qs.append(k,val);});
+  qs.set('ps_preview','1'); qs.set('letterhead',String(mode));
+  return '/report-view/'+v[0]+'/'+v[1]+'?'+qs.toString();
+ }
+ function fit(){var sc=stg.clientWidth/794; frame.style.transform='scale('+sc+')'; stg.style.height=(1123*sc)+'px';}
+ function loadPv(){ if(!SAMPLES.length)return; frame.src=pvUrl(); }
+ function schedule(){ if(!SAMPLES.length)return; clearTimeout(tmr); tmr=setTimeout(loadPv,450); }
+ if(SAMPLES.length){
+  SAMPLES.forEach(function(x){var o=document.createElement('option');o.value=x.p+'-'+x.t;o.textContent=x.n+' - '+x.c;smp.appendChild(o);});
+  document.getElementById('pvNote').textContent='Preview uses a real saved result. Zoomed out to fit - use the button above to open it full size.';
+  smp.addEventListener('change',loadPv);
+  document.getElementById('mN').onclick=function(){mode=0;this.className='on';document.getElementById('mL').className='';loadPv();};
+  document.getElementById('mL').onclick=function(){mode=1;this.className='on';document.getElementById('mN').className='';loadPv();};
+  document.getElementById('pvOpen').onclick=function(){window.open(pvUrl(),'_blank');};
+  form.addEventListener('input',schedule); form.addEventListener('change',schedule);
+  var _pr=window.preset,_rc=window.resetCard; window.preset=function(n){_pr(n);schedule();}; window.resetCard=function(b){_rc(b);schedule();};
+  window.addEventListener('resize',fit); fit(); loadPv();
+ } else {
+  stg.style.display='none'; document.getElementById('mockWrap').style.display='block';
+  document.getElementById('pvOpen').style.display='none'; document.querySelector('.seg').style.display='none'; smp.style.display='none';
+  document.getElementById('pvNote').textContent='No finished report exists yet, so a sample layout is shown. Once a patient has results, a real report preview appears here.';
+ }
+})();
+</script>
+</body>
+</html>
+"""
 
 
 @app.post("/print-settings")
@@ -12952,11 +17180,40 @@ async def print_settings_save(request: Request):
     fia_margin_left_px = int(_clamp(form_data.get("fia_margin_left_px"), -100, 100, DEFAULT_PRINT_SETTINGS["fia_margin_left_px"]))
     fia_margin_right_px = int(_clamp(form_data.get("fia_margin_right_px"), -50, 100, DEFAULT_PRINT_SETTINGS["fia_margin_right_px"]))
     category_note_font_size = int(_clamp(form_data.get("category_note_font_size"), 6, 20, DEFAULT_PRINT_SETTINGS["category_note_font_size"]))
-    sig_margin_top_px = int(_clamp(form_data.get("sig_margin_top_px"), -50, 50, DEFAULT_PRINT_SETTINGS["sig_margin_top_px"]))
+    sig_margin_top_px = int(_clamp(form_data.get("sig_margin_top_px"), -400, 400, DEFAULT_PRINT_SETTINGS["sig_margin_top_px"]))
     sig_margin_bottom_px = int(_clamp(form_data.get("sig_margin_bottom_px"), -50, 50, DEFAULT_PRINT_SETTINGS["sig_margin_bottom_px"]))
-    sig_margin_left_px = int(_clamp(form_data.get("sig_margin_left_px"), -50, 50, DEFAULT_PRINT_SETTINGS["sig_margin_left_px"]))
+    sig_margin_left_px = int(_clamp(form_data.get("sig_margin_left_px"), -400, 400, DEFAULT_PRINT_SETTINGS["sig_margin_left_px"]))
     sig_margin_right_px = int(_clamp(form_data.get("sig_margin_right_px"), -50, 50, DEFAULT_PRINT_SETTINGS["sig_margin_right_px"]))
-    sig_img_height_px = int(_clamp(form_data.get("sig_img_height_px"), 20, 200, DEFAULT_PRINT_SETTINGS["sig_img_height_px"]))
+    sig_img_height_px = int(_clamp(form_data.get("sig_img_height_px"), 20, 1000, DEFAULT_PRINT_SETTINGS["sig_img_height_px"]))
+    show_mlt_signature = 1 if form_data.get("show_mlt_signature") else 0
+    show_mlt_details = 1 if form_data.get("show_mlt_details") else 0
+    mlt_name = str(form_data.get("mlt_name") or "").strip()[:80]
+    mlt_designation = str(form_data.get("mlt_designation") or "").strip()[:80]
+    mlt_reg_no = str(form_data.get("mlt_reg_no") or "").strip()[:60]
+    D = DEFAULT_PRINT_SETTINGS
+    note_show = 1 if form_data.get("note_show") else 0
+    note_margin_top_px = int(_clamp(form_data.get("note_margin_top_px"), -30, 60, D["note_margin_top_px"]))
+    note_margin_bottom_px = int(_clamp(form_data.get("note_margin_bottom_px"), -30, 60, D["note_margin_bottom_px"]))
+    note_margin_left_px = int(_clamp(form_data.get("note_margin_left_px"), -30, 60, D["note_margin_left_px"]))
+    note_margin_right_px = int(_clamp(form_data.get("note_margin_right_px"), -30, 60, D["note_margin_right_px"]))
+    note_padding_px = int(_clamp(form_data.get("note_padding_px"), 0, 20, D["note_padding_px"]))
+    note_line_height = _clamp(form_data.get("note_line_height"), 1.0, 2.0, D["note_line_height"])
+    note_text_align = str(form_data.get("note_text_align") or "left").lower()
+    if note_text_align not in ("left", "center", "right", "justify"):
+        note_text_align = "left"
+    note_bold = 1 if form_data.get("note_bold") else 0
+    note_border = 1 if form_data.get("note_border") else 0
+    note_table_cell_padding_px = int(_clamp(form_data.get("note_table_cell_padding_px"), 0, 10, D["note_table_cell_padding_px"]))
+    report_shift_y_mm = round(_clamp(form_data.get("report_shift_y_mm"), -30, 30, D["report_shift_y_mm"]), 1)
+    report_shift_letterhead = 1 if form_data.get("report_shift_letterhead") else 0
+    barcode_width_px = int(_clamp(form_data.get("barcode_width_px"), 80, 600, D["barcode_width_px"]))
+    barcode_height_px = int(_clamp(form_data.get("barcode_height_px"), 8, 60, D["barcode_height_px"]))
+    printed_on_shift_y_mm = round(_clamp(form_data.get("printed_on_shift_y_mm"), -4, 40, D["printed_on_shift_y_mm"]), 1)
+    show_mlt_signature_normal = 1 if form_data.get("show_mlt_signature_normal") else 0
+    patient_box_shift_y_mm = round(_clamp(form_data.get("patient_box_shift_y_mm"), -30, 30, D["patient_box_shift_y_mm"]), 1)
+    test_title_shift_y_mm = round(_clamp(form_data.get("test_title_shift_y_mm"), -30, 30, D["test_title_shift_y_mm"]), 1)
+    table_header_shift_y_mm = round(_clamp(form_data.get("table_header_shift_y_mm"), -30, 30, D["table_header_shift_y_mm"]), 1)
+    table_rows_shift_y_mm = round(_clamp(form_data.get("table_rows_shift_y_mm"), -30, 30, D["table_rows_shift_y_mm"]), 1)
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -12969,6 +17226,12 @@ async def print_settings_save(request: Request):
             fia_margin_top_px = ?, fia_margin_bottom_px = ?, fia_margin_left_px = ?, fia_margin_right_px = ?,
             category_note_font_size = ?,
             sig_margin_top_px = ?, sig_margin_bottom_px = ?, sig_margin_left_px = ?, sig_margin_right_px = ?, sig_img_height_px = ?,
+            show_mlt_signature = ?, show_mlt_details = ?, mlt_name = ?, mlt_designation = ?, mlt_reg_no = ?,
+            note_show = ?, note_margin_top_px = ?, note_margin_bottom_px = ?, note_margin_left_px = ?, note_margin_right_px = ?,
+            note_padding_px = ?, note_line_height = ?, note_text_align = ?, note_bold = ?, note_border = ?, note_table_cell_padding_px = ?,
+            report_shift_y_mm = ?, report_shift_letterhead = ?, barcode_width_px = ?, barcode_height_px = ?,
+            printed_on_shift_y_mm = ?, show_mlt_signature_normal = ?,
+            patient_box_shift_y_mm = ?, test_title_shift_y_mm = ?, table_header_shift_y_mm = ?, table_rows_shift_y_mm = ?,
             updated_at = ?
         WHERE id = 1
     """, (row_padding_px, base_font_size_px, header_font_size_px, line_height,
@@ -12978,6 +17241,12 @@ async def print_settings_save(request: Request):
           fia_margin_top_px, fia_margin_bottom_px, fia_margin_left_px, fia_margin_right_px,
           category_note_font_size,
           sig_margin_top_px, sig_margin_bottom_px, sig_margin_left_px, sig_margin_right_px, sig_img_height_px,
+          show_mlt_signature, show_mlt_details, mlt_name, mlt_designation, mlt_reg_no,
+          note_show, note_margin_top_px, note_margin_bottom_px, note_margin_left_px, note_margin_right_px,
+          note_padding_px, note_line_height, note_text_align, note_bold, note_border, note_table_cell_padding_px,
+          report_shift_y_mm, report_shift_letterhead, barcode_width_px, barcode_height_px,
+          printed_on_shift_y_mm, show_mlt_signature_normal,
+          patient_box_shift_y_mm, test_title_shift_y_mm, table_header_shift_y_mm, table_rows_shift_y_mm,
           now_colombo().isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
@@ -13003,6 +17272,12 @@ def print_settings_reset(request: Request):
             fia_margin_top_px = ?, fia_margin_bottom_px = ?, fia_margin_left_px = ?, fia_margin_right_px = ?,
             category_note_font_size = ?,
             sig_margin_top_px = ?, sig_margin_bottom_px = ?, sig_margin_left_px = ?, sig_margin_right_px = ?, sig_img_height_px = ?,
+            show_mlt_signature = ?, show_mlt_details = ?,
+            note_show = ?, note_margin_top_px = ?, note_margin_bottom_px = ?, note_margin_left_px = ?, note_margin_right_px = ?,
+            note_padding_px = ?, note_line_height = ?, note_text_align = ?, note_bold = ?, note_border = ?, note_table_cell_padding_px = ?,
+            report_shift_y_mm = ?, report_shift_letterhead = ?, barcode_width_px = ?, barcode_height_px = ?,
+            printed_on_shift_y_mm = ?, show_mlt_signature_normal = ?,
+            patient_box_shift_y_mm = ?, test_title_shift_y_mm = ?, table_header_shift_y_mm = ?, table_rows_shift_y_mm = ?,
             updated_at = ?
         WHERE id = 1
     """, (d["row_padding_px"], d["base_font_size_px"], d["header_font_size_px"],
@@ -13012,10 +17287,340 @@ def print_settings_reset(request: Request):
           d["fia_margin_top_px"], d["fia_margin_bottom_px"], d["fia_margin_left_px"], d["fia_margin_right_px"],
           d["category_note_font_size"],
           d["sig_margin_top_px"], d["sig_margin_bottom_px"], d["sig_margin_left_px"], d["sig_margin_right_px"], d["sig_img_height_px"],
+          d["show_mlt_signature"], d["show_mlt_details"],
+          d["note_show"], d["note_margin_top_px"], d["note_margin_bottom_px"], d["note_margin_left_px"], d["note_margin_right_px"],
+          d["note_padding_px"], d["note_line_height"], d["note_text_align"], d["note_bold"], d["note_border"], d["note_table_cell_padding_px"],
+          d["report_shift_y_mm"], d["report_shift_letterhead"], d["barcode_width_px"], d["barcode_height_px"],
+          d["printed_on_shift_y_mm"], d["show_mlt_signature_normal"],
+          d["patient_box_shift_y_mm"], d["test_title_shift_y_mm"], d["table_header_shift_y_mm"], d["table_rows_shift_y_mm"],
           now_colombo().isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
     return RedirectResponse(url="/print-settings?saved=1", status_code=303)
+
+# -------------------------------------------------------------
+# SYSTEM MONITORING / AUDIT LOGS (primary admin only)
+# -------------------------------------------------------------
+def _record_system_activity(request, request_id, status_code, duration_ms,
+                            error=None, traceback_text=None):
+    """Persist a privacy-conscious request audit row. Form bodies, passwords,
+    patient result values and query-string values are intentionally NOT stored."""
+    try:
+        session = _get_session(request.cookies.get("session_token"))
+        username = (session or {}).get("username") or "anonymous"
+        role = (session or {}).get("role") or ""
+        status_code = int(status_code or 0)
+        if error is not None:
+            event_type = "error"
+            error_type = type(error).__name__[:160]
+            error_message = str(error)[:4000]
+        elif status_code >= 500:
+            event_type = "error"
+            error_type = "HTTPError"
+            error_message = f"HTTP {status_code} returned by {request.method} {request.url.path}"
+        elif status_code >= 400:
+            event_type = "warning"
+            error_type = "HTTPStatus"
+            error_message = f"HTTP {status_code} returned by {request.method} {request.url.path}"
+        else:
+            event_type = "activity"
+            error_type = ""
+            error_message = ""
+
+        route = request.scope.get("route")
+        endpoint = getattr(route, "name", "") or ""
+        forwarded = request.headers.get("x-forwarded-for", "")
+        ip_address = (forwarded.split(",", 1)[0].strip() if forwarded
+                      else (request.client.host if request.client else ""))
+        user_agent = request.headers.get("user-agent", "")[:500]
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""INSERT INTO system_activity_logs
+                (request_id, occurred_at, username, role, method, path, endpoint,
+                 status_code, duration_ms, ip_address, user_agent, event_type,
+                 error_type, error_message, traceback_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (request_id, now_colombo().isoformat(timespec="seconds"),
+                 username[:120], role[:80], request.method[:12], request.url.path[:1000],
+                 endpoint[:180], status_code, round(float(duration_ms or 0), 2),
+                 ip_address[:100], user_agent, event_type, error_type,
+                 error_message, (traceback_text or "")[:30000]))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        # Observability is deliberately best-effort and cannot break LIS work.
+        pass
+
+
+def _monitoring_page_shell(title, content):
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{html.escape(title)}</title><style>
+.mon-wrap{{max-width:1250px;margin:22px auto;padding:0 16px;font-family:Segoe UI,Arial,sans-serif;color:#172554}}
+.mon-card{{background:#fff;border:1px solid #e2e8f0;border-radius:13px;padding:18px;margin:14px 0;box-shadow:0 2px 8px rgba(15,23,42,.04)}}
+.mon-head{{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}}
+.mon-title{{font-size:22px;font-weight:800;margin:0;color:#123b68}}.mon-muted{{color:#64748b;font-size:13px}}
+.mon-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px}}
+.mon-stat{{padding:14px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc}}
+.mon-stat b{{display:block;font-size:24px;margin-top:4px;color:#0f3d68}}
+.mon-btn{{display:inline-block;background:#0d47a1;color:#fff;text-decoration:none;border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:pointer}}
+.mon-btn.alt{{background:#475569}}.mon-filter{{display:flex;gap:8px;flex-wrap:wrap;align-items:center}}
+.mon-filter input,.mon-filter select{{padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px}}
+.mon-table-wrap{{overflow-x:auto}}table.mon-table{{width:100%;border-collapse:collapse;font-size:13px;min-width:850px}}
+table.mon-table th,table.mon-table td{{padding:10px 9px;border-bottom:1px solid #e2e8f0;text-align:left;vertical-align:top}}
+table.mon-table th{{background:#f1f5f9;color:#334155;white-space:nowrap}}
+.mon-pill{{display:inline-block;border-radius:20px;padding:3px 8px;font-size:11px;font-weight:800}}
+.mon-error{{background:#fee2e2;color:#991b1b}}.mon-warning{{background:#fef3c7;color:#92400e}}.mon-activity{{background:#dcfce7;color:#166534}}
+.mon-pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:9px;font:12px/1.5 Consolas,monospace;max-height:520px;overflow:auto}}
+.mon-kv{{display:grid;grid-template-columns:180px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #e2e8f0;font-size:13px}}
+@media(max-width:600px){{.mon-kv{{grid-template-columns:1fr;gap:2px}}}}
+</style></head><body><div class="mon-wrap">{content}</div></body></html>""")
+
+
+@app.get("/maintenance/monitoring", response_class=HTMLResponse)
+def maintenance_monitoring_page(request: Request, q: str = Query(""), kind: str = Query("all"),
+                               page: int = Query(1, ge=1)):
+    if not _maintenance_admin_ok(request):
+        return render_locked_page("System Monitoring")
+    q = (q or "").strip()[:160]
+    kind = kind if kind in ("all", "error", "warning", "activity") else "all"
+    page_size = 50
+    offset = (page - 1) * page_size
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) AS n FROM system_activity_logs")
+        total = int(cur.fetchone()["n"] or 0)
+        cur.execute("SELECT COUNT(*) AS n FROM system_activity_logs WHERE event_type = 'error'")
+        errors = int(cur.fetchone()["n"] or 0)
+        cur.execute("SELECT COUNT(*) AS n FROM system_activity_logs WHERE event_type = 'warning'")
+        warnings = int(cur.fetchone()["n"] or 0)
+        where = []
+        args = []
+        if kind != "all":
+            where.append("event_type = ?")
+            args.append(kind)
+        if q:
+            like = f"%{q}%"
+            where.append("(username LIKE ? OR path LIKE ? OR error_message LIKE ? OR request_id LIKE ? OR ip_address LIKE ?)")
+            args.extend([like, like, like, like, like])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        cur.execute("SELECT COUNT(*) AS n FROM system_activity_logs" + clause, tuple(args))
+        filtered = int(cur.fetchone()["n"] or 0)
+        cur.execute("""SELECT id, occurred_at, username, method, path, status_code,
+                       duration_ms, event_type, error_type, error_message, request_id
+                       FROM system_activity_logs""" + clause +
+                    " ORDER BY id DESC LIMIT ? OFFSET ?", tuple(args + [page_size, offset]))
+        logs = cur.fetchall()
+    finally:
+        conn.close()
+
+    rows = "".join(
+        f"""<tr><td>{html.escape(str(x["occurred_at"] or ""))}</td>
+        <td>{html.escape(str(x["username"] or "anonymous"))}</td>
+        <td><b>{html.escape(str(x["method"] or ""))}</b><br>{html.escape(str(x["path"] or ""))}</td>
+        <td><span class="mon-pill mon-{html.escape(str(x["event_type"] or "activity"))}">{html.escape(str(x["status_code"] or ""))} · {html.escape(str(x["event_type"] or ""))}</span></td>
+        <td>{html.escape(str(x["duration_ms"] or 0))} ms</td>
+        <td>{html.escape(str(x["error_type"] or ""))}<br><span class="mon-muted">{html.escape(str(x["error_message"] or "")[:180])}</span></td>
+        <td><a href="/maintenance/monitoring/{int(x['id'])}">Details</a></td></tr>"""
+        for x in logs
+    ) or '<tr><td colspan="7" style="padding:22px;text-align:center;color:#64748b">No matching activity found.</td></tr>'
+    prev_link = f"/maintenance/monitoring?q={quote(q)}&kind={kind}&page={page-1}" if page > 1 else "#"
+    next_link = f"/maintenance/monitoring?q={quote(q)}&kind={kind}&page={page+1}" if offset + page_size < filtered else "#"
+    content = f"""<div class="mon-head"><div><h1 class="mon-title">System Monitoring & Audit Trail</h1>
+    <div class="mon-muted">Primary administrator only · Request history, user activity and server errors</div></div>
+    <a class="mon-btn alt" href="/maintenance">← Maintenance</a></div>
+    <div class="mon-grid mon-card"><div class="mon-stat">All recorded requests<b>{total}</b></div>
+    <div class="mon-stat">Server errors (500+)<b style="color:#b91c1c">{errors}</b></div>
+    <div class="mon-stat">Warnings (400–499)<b style="color:#b45309">{warnings}</b></div>
+    <div class="mon-stat">Current results<b>{filtered}</b></div></div>
+    <div class="mon-card"><form class="mon-filter" method="get" action="/maintenance/monitoring">
+    <input name="q" value="{html.escape(q, quote=True)}" placeholder="Search user, route, error, request ID or IP">
+    <select name="kind"><option value="all" {"selected" if kind=="all" else ""}>All activity</option>
+    <option value="error" {"selected" if kind=="error" else ""}>Errors only</option>
+    <option value="warning" {"selected" if kind=="warning" else ""}>Warnings only</option>
+    <option value="activity" {"selected" if kind=="activity" else ""}>Normal activity</option></select>
+    <button class="mon-btn" type="submit">Filter</button><a class="mon-btn alt" href="/maintenance/monitoring">Reset</a></form></div>
+    <div class="mon-card"><div class="mon-table-wrap"><table class="mon-table"><thead><tr>
+    <th>Time (Sri Lanka)</th><th>User</th><th>Action / Route</th><th>Status</th><th>Duration</th><th>Error summary</th><th>View</th>
+    </tr></thead><tbody>{rows}</tbody></table></div>
+    <div class="mon-head" style="margin-top:14px"><span class="mon-muted">Page {page} · Showing {len(logs)} of {filtered}</span>
+    <div><a class="mon-btn alt" href="{prev_link}">Previous</a> <a class="mon-btn" href="{next_link}">Next</a></div></div></div>
+    <div class="mon-muted">Privacy: request bodies, passwords, patient results and query-string values are not recorded. Error details may contain server-side identifiers; keep this page restricted to the primary admin.</div>"""
+    return _monitoring_page_shell("System Monitoring", content)
+
+
+@app.get("/maintenance/monitoring/{log_id}", response_class=HTMLResponse)
+def maintenance_monitoring_detail(request: Request, log_id: int):
+    if not _maintenance_admin_ok(request):
+        return render_locked_page("System Monitoring")
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM system_activity_logs WHERE id = ? LIMIT 1", (log_id,))
+        item = cur.fetchone()
+    finally:
+        conn.close()
+    if not item:
+        return _monitoring_page_shell("Log not found", '<div class="mon-card">Log entry not found. <a href="/maintenance/monitoring">Back</a></div>')
+    fields = ("request_id", "occurred_at", "username", "role", "method", "path", "endpoint",
+              "status_code", "duration_ms", "ip_address", "user_agent", "event_type",
+              "error_type", "error_message")
+    kv = "".join(f'<div class="mon-kv"><b>{html.escape(k.replace("_", " ").title())}</b><span>{html.escape(str(item[k] or "—"))}</span></div>' for k in fields)
+    trace = html.escape(str(item["traceback_text"] or "No traceback captured for this response."))
+    content = f"""<div class="mon-head"><div><h1 class="mon-title">Activity / Error Details #{log_id}</h1>
+    <div class="mon-muted">Full request metadata and diagnostic traceback when available</div></div>
+    <a class="mon-btn alt" href="/maintenance/monitoring">← Back to logs</a></div>
+    <div class="mon-card">{kv}</div><div class="mon-card"><h3>Exception traceback</h3><pre class="mon-pre">{trace}</pre></div>"""
+    return _monitoring_page_shell("Monitoring Detail", content)
+
+
+# -------------------------------------------------------------
+# MAINTENANCE (primary admin only)
+# -------------------------------------------------------------
+# Patient clean-up tools. Only the primary "admin" account (verified from the
+# SERVER-SIDE session, never from client cookies) can open or use this page;
+# every other user gets Access Denied and never sees the sidebar link.
+def _maintenance_admin_ok(request: Request) -> bool:
+    try:
+        return is_super_admin(_shell_user_from_request(request) or {})
+    except Exception:
+        return False
+
+
+_PATIENT_CHILD_DELETES = (
+    "DELETE FROM report_results WHERE report_id IN (SELECT id FROM reports WHERE patient_id = ?)",
+    "DELETE FROM results WHERE patient_id = ?",
+    "DELETE FROM reports WHERE patient_id = ?",
+    "DELETE FROM patient_parameter_results WHERE patient_id = ?",
+    "DELETE FROM patient_assigned_tests WHERE patient_id = ?",
+    "DELETE FROM share_links WHERE patient_id = ?",
+    "DELETE FROM report_qr_tokens WHERE patient_id = ?",
+    "DELETE FROM patient_report_bundle_tokens WHERE patient_id = ?",
+    "DELETE FROM bill_payments WHERE patient_id = ?",
+    "DELETE FROM bill_accounts WHERE patient_id = ?",
+    "DELETE FROM outsource_orders WHERE patient_id = ?",
+)
+
+
+def _delete_patient_everywhere(cursor, patient_id: int) -> None:
+    """Remove a patient and every row that belongs to them. Tables that were
+    never created on this database (e.g. billing before first use) are skipped."""
+    for sql in _PATIENT_CHILD_DELETES:
+        try:
+            cursor.execute(sql, (patient_id,))
+        except Exception:
+            pass
+    cursor.execute("DELETE FROM patients WHERE id = ?", (patient_id,))
+
+
+@app.get("/maintenance", response_class=HTMLResponse)
+def maintenance_page(request: Request, q: str = Query(""), msg: str = Query("")):
+    if not _maintenance_admin_ok(request):
+        return render_locked_page("Maintenance")
+
+    q = (q or "").strip()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    if q:
+        like = f"%{q}%"
+        pid = int(q) if q.isdigit() else -1
+        cursor.execute(
+            "SELECT id, title, name, phone, created_at FROM patients "
+            "WHERE id = ? OR name LIKE ? OR phone LIKE ? ORDER BY id DESC LIMIT 100",
+            (pid, like, like))
+    else:
+        cursor.execute("SELECT id, title, name, phone, created_at FROM patients ORDER BY id DESC LIMIT 100")
+    patients = cursor.fetchall()
+    conn.close()
+
+    rows = "".join(
+        f"""<tr>
+            <td><input type="checkbox" name="patient_ids" value="{int(p['id'])}"></td>
+            <td>#{int(p['id'])}</td>
+            <td>{html.escape(((p['title'] or '') + ' ' + (p['name'] or '')).strip())}</td>
+            <td>{html.escape(str(p['phone'] or '-'))}</td>
+            <td>{html.escape(str(p['created_at'] or '-'))}</td>
+        </tr>"""
+        for p in patients
+    ) or '<tr><td colspan="5" style="text-align:center;color:#64748b;padding:20px;">No patients found.</td></tr>'
+
+    banner = f'<div class="mt-msg">{html.escape(msg)}</div>' if msg else ""
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maintenance</title>
+<style>
+ .mt-wrap{{max-width:1000px;margin:24px auto;padding:0 16px;font-family:Segoe UI,Arial,sans-serif;}}
+ .mt-card{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.06);}}
+ .mt-card h2{{margin:0 0 4px;color:#0f4c81;}}
+ .mt-warn{{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 14px;border-radius:8px;font-size:13px;margin:12px 0;}}
+ .mt-msg{{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-weight:600;}}
+ .mt-search{{display:flex;gap:8px;margin:12px 0;}}
+ .mt-search input{{flex:1;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;}}
+ .mt-btn{{background:#0f4c81;color:#fff;border:none;padding:9px 16px;border-radius:8px;cursor:pointer;font-weight:600;}}
+ .mt-del{{background:#dc2626;}}
+ table.mt{{width:100%;border-collapse:collapse;font-size:14px;}}
+ table.mt th,table.mt td{{padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left;}}
+ table.mt th{{background:#f1f5f9;}}
+ .mt-actions{{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap;}}
+ .mt-actions input[type=text]{{padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;width:200px;}}
+</style></head><body>
+<div class="mt-wrap"><div class="mt-card">
+  <h2>Maintenance</h2>
+  <div style="color:#64748b;font-size:13px;">Administrator tools. Visible to the primary admin account only.</div>
+  <div style="margin:14px 0;"><a href="/maintenance/monitoring" style="display:inline-block;background:#0d47a1;color:#fff;text-decoration:none;padding:10px 15px;border-radius:8px;font-weight:700;">
+    <i class="fa-solid fa-shield-halved"></i> System Monitoring &amp; Error Logs</a></div>
+  {banner}
+  <h3 style="margin:18px 0 0;">Delete Patients</h3>
+  <div class="mt-warn"><b>Warning:</b> deleting a patient permanently removes their tests, results, reports,
+  share links and billing/payment records. This cannot be undone and the revenue figures will change.</div>
+  <form class="mt-search" method="get" action="/maintenance">
+    <input type="text" name="q" value="{html.escape(q, quote=True)}" placeholder="Search by name, phone or reference no">
+    <button class="mt-btn" type="submit">Search</button>
+  </form>
+  <form method="post" action="/maintenance/delete-patients" id="mtForm">
+    <table class="mt"><thead><tr>
+      <th><input type="checkbox" onclick="document.querySelectorAll('input[name=patient_ids]').forEach(function(c){{c.checked=this.checked}}.bind(this))"></th>
+      <th>Ref No</th><th>Patient</th><th>Phone</th><th>Registered</th></tr></thead>
+      <tbody>{rows}</tbody></table>
+    <div class="mt-actions">
+      <input type="text" name="confirm_text" placeholder='Type DELETE to confirm' autocomplete="off">
+      <button class="mt-btn mt-del" type="submit"
+        onclick="return confirm('Permanently delete the selected patients and ALL their data?');">Delete selected</button>
+      <span style="color:#64748b;font-size:12px;">Showing the latest 100 matches.</span>
+    </div>
+  </form>
+</div></div></body></html>"""
+
+
+@app.post("/maintenance/delete-patients")
+async def maintenance_delete_patients(request: Request):
+    if not _maintenance_admin_ok(request):
+        return render_locked_page("Maintenance")
+
+    form = await request.form()
+    if (form.get("confirm_text") or "").strip() != "DELETE":
+        return RedirectResponse(url="/maintenance?msg=" + quote("Type DELETE in the box to confirm. Nothing was deleted."), status_code=303)
+
+    ids = []
+    for v in form.getlist("patient_ids"):
+        try:
+            ids.append(int(v))
+        except (TypeError, ValueError):
+            pass
+    if not ids:
+        return RedirectResponse(url="/maintenance?msg=" + quote("No patients selected."), status_code=303)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    for pid in ids:
+        _delete_patient_everywhere(cursor, pid)
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/maintenance?msg=" + quote(f"Deleted {len(ids)} patient(s)."), status_code=303)
+
 
 # -------------------------------------------------------------
 # PROFESSIONAL LAB REPORT VIEW (Letterhead Background, QR, Sig, Comment Box)
@@ -13052,7 +17657,15 @@ _NOTE_JS_URL_RE = re.compile(
 # cellpadding presentation attributes that render as thick/beveled lines on
 # the report. Strip them - the report CSS controls all table borders.
 _NOTE_TABLE_PRESENT_ATTR_RE = re.compile(
-    r"""\s(?:border|cellspacing|cellpadding)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I
+    r"""\s(?:border|cellspacing|cellpadding|width|height|bgcolor|rules|frame|bordercolor|align|valign)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I
+)
+
+# Word/Excel paste often puts border declarations inside inline style="..."
+# attributes (e.g. style="border:2px solid ...; border-width:..."). Those are
+# NOT covered by the attribute-name strip above, so they render as thick
+# lines. Remove any style attribute containing a border declaration.
+_NOTE_STYLE_BORDER_RE = re.compile(
+    r"""\sstyle\s*=\s*(?:"[^"]*\\bborder[^"]*"|'[^']*\\bborder[^']*'|[^\s>]*\\bborder[^\s>]*)""", re.I
 )
 _NOTE_VOID_TAGS = {"br", "hr", "img", "col", "input", "meta", "link", "wbr", "area", "base", "source", "track"}
 
@@ -13117,6 +17730,7 @@ def prepare_category_note_html(raw_note) -> str:
             cleaned = _NOTE_EVENT_ATTR_RE.sub("", cleaned)
             cleaned = _NOTE_JS_URL_RE.sub(r'\1="#"', cleaned)
             cleaned = _NOTE_TABLE_PRESENT_ATTR_RE.sub("", cleaned)
+            cleaned = _NOTE_STYLE_BORDER_RE.sub("", cleaned)
             if cleaned == text:
                 break
             text = cleaned
@@ -13127,10 +17741,62 @@ def prepare_category_note_html(raw_note) -> str:
         return html.escape(text)
 
 
+@app.post("/set-abst-visibility/{patient_id}/{test_id}")
+async def set_abst_visibility(patient_id: int, test_id: int, request: Request):
+    """Saves the 'Hide ABST' flag immediately (works even when the test is locked)."""
+    if not user_can(request, "can_edit_results"):
+        return HTMLResponse("forbidden", status_code=403)
+    form_data = await request.form()
+    flag = 1 if str(form_data.get("hide", "0")) == "1" else 0
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute("ALTER TABLE patient_assigned_tests ADD COLUMN hide_abst INTEGER DEFAULT 0")
+            conn.commit()
+        except Exception:
+            pass
+        cursor.execute("UPDATE patient_assigned_tests SET hide_abst = ? WHERE patient_id = ? AND test_id = ?",
+                       (flag, patient_id, test_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return HTMLResponse("ok")
+
+
+@app.post("/set-critical/{patient_id}/{test_id}")
+async def set_critical(patient_id: int, test_id: int, request: Request):
+    """Saves the critical-result flag + short wording instantly (works even when locked)."""
+    if not user_can(request, "can_edit_results"):
+        return HTMLResponse("forbidden", status_code=403)
+    form_data = await request.form()
+    flag = 1 if str(form_data.get("flag", "0")) == "1" else 0
+    note = re.sub(r"\s+", " ", str(form_data.get("note", "") or "")).strip()[:120]
+    show_doc = 0 if str(form_data.get("doc", "1")) == "0" else 1
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        for col, ddl in (("is_critical", "INTEGER DEFAULT 0"), ("critical_note", "TEXT"), ("critical_show_doctor", "INTEGER DEFAULT 1")):
+            try:
+                cursor.execute(f"ALTER TABLE patient_assigned_tests ADD COLUMN {col} {ddl}")
+                conn.commit()
+            except Exception:
+                pass
+        cursor.execute("UPDATE patient_assigned_tests SET is_critical = ?, critical_note = ?, critical_show_doctor = ? WHERE patient_id = ? AND test_id = ?",
+                       (flag, note, show_doc, patient_id, test_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return HTMLResponse("ok")
+
+
 @app.get("/report-view/{patient_id}/{test_id}", response_class=HTMLResponse)
 def report_view(patient_id: int, test_id: int, request: Request, letterhead: Optional[int] = None):
     # Staff route: unchanged behaviour, still requires a DB-verified permission.
-    return _build_report_html(patient_id, test_id, request, letterhead=letterhead, public=False)
+    out = _build_report_html(patient_id, test_id, request, letterhead=letterhead, public=False)
+    if request.query_params.get("ps_preview") == "1" and isinstance(out, str):
+        out = out.replace("</head>", "<style>.action-bar{display:none !important;} body{margin-top:0 !important;}</style></head>", 1)
+    return out
 
 
 def _strip_staff_controls(report_html: str) -> str:
@@ -13172,6 +17838,10 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
     # only when no explicit value is given do we fall back to the
     # admin-configured default from Print Layout Settings.
     print_settings = get_print_settings()
+    if (not public) and request.query_params.get("ps_preview") == "1" \
+            and user_has_access(get_current_user(request), "print_settings"):
+        # Unsaved live preview from /print-settings: show the real report with the typed values.
+        print_settings = {**print_settings, **_ps_overrides_from_params(request.query_params)}
     if letterhead is None:
         letterhead = print_settings["default_letterhead"]
 
@@ -13189,6 +17859,59 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         f"height: {print_settings['sig_img_height_px']}px !important; "
         f"position: relative;"
     )
+
+    # Per-section up/down moves (Print Layout Settings, mm, + = down).
+    # Everything below emits NOTHING extra when a value is 0, so reports are
+    # byte-for-byte what they were before unless an offset is configured.
+    # Literal mm values on position:relative (block / inner <div>) are used
+    # because browser screen, browser print and WeasyPrint all honour them
+    # (WeasyPrint ignores relative offsets on <thead>/<tr>/<td>/<th> itself).
+    def _ps_shift_mm(_key):
+        try:
+            _v = float(print_settings.get(_key, 0) or 0)
+        except (TypeError, ValueError):
+            _v = 0.0
+        return round(max(-30.0, min(30.0, _v)), 2)
+
+    def _ps_shift_style(_key):
+        _v = _ps_shift_mm(_key)
+        return f' style="position:relative; top:{_v}mm;"' if _v else ""
+
+    # Test category name: moves WITH everything below it (column headings,
+    # parameters, notes, footer) by changing the title's top margin in normal
+    # flow, so nothing overlaps. Patient box above stays where it is.
+    _title_shift_mm = _ps_shift_mm("test_title_shift_y_mm")
+    _title_margin_style = (
+        f' style="margin-top:{round((12 + _title_shift_mm * 3.7795) if _title_shift_mm > 0 else (_title_shift_mm * 3.7795), 2)}px;"' if _title_shift_mm else ""
+    )
+    _hdr_shift_mm = _ps_shift_mm("table_header_shift_y_mm")
+    _rows_shift_mm = _ps_shift_mm("table_rows_shift_y_mm")
+
+    def _shift_cell(_html):
+        if not _rows_shift_mm:
+            return _html
+        return f'<div style="position:relative; top:{_rows_shift_mm}mm;">{_html}</div>'
+
+    def _hdr_th(_width, _align, _label):
+        return f'<th style="width:{_width:.2f}%;text-align:{_align};">{_label}</th>'
+
+    # Flow spacers (no overlap, works in browser + WeasyPrint): + pushes down
+    # with a real empty block, - pulls up with a negative margin that collapses
+    # into the neighbouring gap.
+    def _flow_spacer(_mm, _lead=0):
+        if not _mm:
+            return ""
+        _px = round(_mm * 3.7795, 2)
+        if _px > 0:
+            _ml = f"margin-top:-{_lead}px;" if _lead else ""
+            return f'<div style="height:{_px}px;{_ml}"></div>'
+        return f'<div style="height:0;margin-bottom:{_px}px;"></div>'
+
+    # Column headings: heading row + parameters + everything below move together.
+    _hdr_spacer_html = _flow_spacer(_hdr_shift_mm, 3)  # 3 = table margin-top that no longer collapses with the title gap
+    # Parameters: the rows (text moved visually) + everything below move together;
+    # the column heading row stays where it is.
+    _rows_spacer_html = _flow_spacer(_rows_shift_mm)
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -13248,7 +17971,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         or "Main Branch"
     )
 
-    ref_no = f"MED-{patient.get('id', 0):04d}"
+    ref_no = f"{REF_PREFIX}-{patient.get('id', 0):04d}"
     manual_bill_no = str(patient.get("manual_bill_no") or "").strip()
     # Keep the existing reference number unchanged when no manual bill was
     # entered; otherwise append it exactly once using the requested slash.
@@ -13291,6 +18014,18 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
 
     recv_parsed = format_report_datetime(recv_raw_value) if recv_raw_value else None
     received_on = recv_parsed if recv_parsed else "N/A"
+    # The barcode itself carries: ref no | name | age | date time (nothing is
+    # printed under it). Plain ASCII only (Code 128-B); long names are cut so the
+    # barcode stays scannable.
+    def _bc_clean(x):
+        return " ".join(str(x or "").encode("ascii", "ignore").decode("ascii").split())
+    _bc_age = _bc_clean(str(gender_age or "").split("/")[-1]).replace(" ", "")
+    _bc_dt = _bc_clean(received_on)
+    try:
+        _bc_dt = datetime.strptime(_bc_dt, "%d/%m/%Y %I:%M %p").strftime("%d/%m/%y %H:%M")
+    except Exception:
+        pass
+    barcode_payload = "|".join(x for x in (_bc_clean(ref_no), _bc_clean(patient_name)[:18], _bc_age, _bc_dt) if x and x != "N/A")
 
     department = "GENERAL"
     specimen = "N/A"
@@ -13322,7 +18057,8 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 if n_key in t_keys and test_row[n_key]:
                     raw_note = str(test_row[n_key])
                     clean_note = prepare_category_note_html(raw_note)
-                    test_notes_html = f"<div class='report-test-note test-category-note interpretation-note'>{clean_note}</div>"
+                    if print_settings.get("note_show", 1):
+                        test_notes_html = f"<div class='report-test-note test-category-note interpretation-note'>{clean_note}</div>"
                     break
     except Exception as e:
         pass
@@ -13405,6 +18141,47 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
     reported_on = rep_parsed if rep_parsed else received_on
     printed_on = now_colombo().strftime("%d/%m/%Y %I:%M %p")
 
+    # MLT signature / details are optional (Print Layout Settings).
+    mlt_signature_html = ""
+    mlt_signature_abs_html = ""
+    if (print_settings.get("show_mlt_signature") if letterhead != 0
+            else print_settings.get("show_mlt_signature_normal", 1)):
+        # Embed the file itself (no network fetch) so it shows in browser,
+        # print, PDF, WhatsApp public link and JPG/PDF downloads, with or
+        # without the letterhead. Falls back to the URL if the file is not
+        # readable.
+        signature_img_url = _signature_src(signature_img_url)
+        if letterhead != 0:
+            _mm = 0.2646
+            _sig_bottom_mm = round(21.0 - float(print_settings.get("sig_margin_top_px", 0) or 0) * _mm, 2)
+            _sig_right_mm = round(8.0 - float(print_settings.get("sig_margin_left_px", 0) or 0) * _mm, 2)
+            mlt_signature_abs_html = (
+                f'<img src="{signature_img_url}" alt="MLT Signature" class="sig-abs" '
+                f'style="position:absolute; right:{_sig_right_mm}mm; bottom:{_sig_bottom_mm}mm; '
+                f'height:{int(print_settings.get("sig_img_height_px", 60) or 60)}px; width:auto; '
+                f'max-width:200mm; object-fit:contain; z-index:5;" '
+                f'onerror="this.style.display=\'none\';">'
+            )
+        else:
+            mlt_signature_abs_html = ""
+        mlt_signature_html = (
+            f'<img src="{signature_img_url}" alt="MLT Signature" class="sig-img-new" '
+            f'style="{sig_img_inline_style}" onerror="this.style.display=\'none\';">'
+        )
+        if letterhead != 0:
+            mlt_signature_html = ""
+    mlt_details_html = ""
+    if print_settings.get("show_mlt_details"):
+        _n = html.escape(str(print_settings.get("mlt_name") or "").strip())
+        _d = html.escape(str(print_settings.get("mlt_designation") or "").strip())
+        _r = html.escape(str(print_settings.get("mlt_reg_no") or "").strip())
+        if _n:
+            mlt_details_html += f'<b class="mlt-name">{_n}</b>'
+        if _d:
+            mlt_details_html += f'<span class="mlt-details" style="color: #222;">{_d}</span>'
+        if _r:
+            mlt_details_html += f'<span class="mlt-details" style="color: #444;">{_r}</span>'
+
     patient_age_days = patient_age_to_days(patient)
     patient_gender = normalize_patient_gender(patient.get("gender"))
 
@@ -13415,7 +18192,8 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
 
     for tbl in possible_tables:
         try:
-            cols=_cached_table_cols(cursor, tbl)
+            cursor.execute(f"PRAGMA table_info({tbl});")
+            cols=[c[1] for c in cursor.fetchall()]
             if not cols: continue
             n_col=next((c for c in possible_cols if c in cols), "param_name" if "param_name" in cols else cols[1])
             u_col=next((c for c in ["unit","units"] if c in cols),None)
@@ -13493,22 +18271,41 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         critical_html = ""
     in_abst_section = False
 
-    # Batched lookups (2 queries total instead of 2 per parameter). Any
-    # problem makes these None and the original per-parameter queries run.
-    _ref_map = None
-    _results_map = None
-    if params:
+    # Auto-hide: a culture test whose ABST block was never filled in (nothing
+    # entered under the ABST heading) prints without the empty ABST table,
+    # even if the operator forgot to tick "Hide ABST".
+    if params and not hide_abst_flag and test_is_culture(test_name):
         try:
-            _pid_list = []
-            for _p in params:
-                _pv = dict(_p).get("id")
-                if _pv is not None:
-                    _pid_list.append(int(_pv))
-            _ref_map = select_best_ref_range_batch(cursor, _pid_list, patient_gender, patient_age_days)
+            _seen_heading = False
+            _abst_param_ids = []
+            for _pp in params:
+                _pd = dict(_pp)
+                _pn = str(_pd.get(name_col) or "").strip()
+                if not _seen_heading:
+                    if is_abst_section_marker(_pn):
+                        _seen_heading = True
+                    continue
+                if _pn in ("", ".", "-", "_") or is_abst_section_marker(_pn):
+                    continue
+                _abst_param_ids.append(_pd.get("id"))
+            if _seen_heading and _abst_param_ids:
+                _abst_filled = False
+                for _pid in _abst_param_ids:
+                    cursor.execute(
+                        "SELECT result_value FROM patient_parameter_results WHERE patient_id=? AND test_id=? AND parameter_id=? LIMIT 1",
+                        (patient_id, test_id, _pid),
+                    )
+                    _rv = cursor.fetchone()
+                    if _rv and _rv[0] is not None and str(_rv[0]).strip() not in ("", "-", "--", "."):
+                        _abst_filled = True
+                        break
+                if not _abst_filled:
+                    hide_abst_flag = True
         except Exception:
-            _ref_map = None
-        _results_map = _prefetch_param_results(cursor, patient_id, test_id)
+            pass
 
+    _pf_rr = _prefetch_ref_ranges(cursor, [dict(_pp).get("id") for _pp in params]) if params else None
+    _pf_pr = _prefetch_param_results(cursor, patient_id, test_id) if params else None
     if params:
         for p in params:
             d=dict(p); p_id=d.get("id")
@@ -13541,41 +18338,27 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             p_name=raw_name_str or "Parameter"
             unit=str(d.get(unit_col,"") or "").strip() if unit_col else ""
             default_ref=str(d.get(range_col,"") or "").strip() if range_col else ""
-            if p_id is None:
-                matched=None
-            else:
-                _mk=int(p_id)
-                if _ref_map is None or _ref_map.get(_mk, _REF_FALLBACK) is _REF_FALLBACK:
-                    matched=select_best_ref_range(cursor,_mk,patient_gender,patient_age_days)
-                else:
-                    matched=_ref_map[_mk]
+            matched=select_best_ref_range(cursor,int(p_id),patient_gender,patient_age_days,prefetched=_pf_rr) if p_id is not None else None
             ref_range=matched or default_ref
             res="-"
             result_is_bold = False
-            if _results_map is not None:
-                try:
-                    _rk = int(p_id)
-                except (TypeError, ValueError):
-                    _rk = p_id
-                rr = _results_map.get(_rk)
+            try:
+                if _pf_pr is not None:
+                    rr=_pf_pr.get(p_id)
+                else:
+                    cursor.execute("SELECT result_value, COALESCE(is_bold,0) AS is_bold FROM patient_parameter_results WHERE patient_id=? AND test_id=? AND parameter_id=? LIMIT 1",(patient_id,test_id,p_id))
+                    rr=cursor.fetchone()
                 if rr and rr["result_value"] is not None and str(rr["result_value"]).strip():
                     res=str(rr["result_value"]).strip()
                     result_is_bold = bool(rr["is_bold"])
-            else:
+            except sqlite3.Error:
                 try:
-                    cursor.execute("SELECT result_value, COALESCE(is_bold,0) AS is_bold FROM patient_parameter_results WHERE patient_id=? AND test_id=? AND parameter_id=? LIMIT 1",(patient_id,test_id,p_id))
+                    cursor.execute("SELECT result_value, COALESCE(is_bold,0) AS is_bold FROM patient_parameter_results WHERE patient_id=? AND parameter_id=? LIMIT 1",(patient_id,p_id))
                     rr=cursor.fetchone()
                     if rr and rr["result_value"] is not None and str(rr["result_value"]).strip():
                         res=str(rr["result_value"]).strip()
                         result_is_bold = bool(rr["is_bold"])
-                except sqlite3.Error:
-                    try:
-                        cursor.execute("SELECT result_value, COALESCE(is_bold,0) AS is_bold FROM patient_parameter_results WHERE patient_id=? AND parameter_id=? LIMIT 1",(patient_id,p_id))
-                        rr=cursor.fetchone()
-                        if rr and rr["result_value"] is not None and str(rr["result_value"]).strip():
-                            res=str(rr["result_value"]).strip()
-                            result_is_bold = bool(rr["is_bold"])
-                    except sqlite3.Error: pass
+                except sqlite3.Error: pass
 
             # Capture Total WBC / differential % values for the Absolute
             # Differential Count sub-section, purely in-memory for this
@@ -13612,7 +18395,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 if cell_align == "none":
                     continue
                 row_cells.append(
-                    f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;border-bottom:none;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{cell_value}</td>'
+                    f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;border-bottom:none;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{_shift_cell(cell_value)}</td>'
                 )
             rows_html += "<tr>" + "".join(row_cells) + "</tr>"
     elif main_result_val:
@@ -13631,7 +18414,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             if cell_align == "none":
                 continue
             row_cells.append(
-                f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{cell_value}</td>'
+                f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{_shift_cell(cell_value)}</td>'
             )
         rows_html = "<tr>" + "".join(row_cells) + "</tr>"
     else:
@@ -13667,7 +18450,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 if cell_align == "none":
                     continue
                 row_cells.append(
-                    f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;border-bottom:none;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{cell_value}</td>'
+                    f'<td style="width:{col_widths[idx]:.2f}%;padding:var(--dynamic-row-padding) 7px;border-bottom:none;text-align:{cell_align};font-weight:{cell_weight};color:{cell_color};line-height:var(--dynamic-line-height);">{_shift_cell(cell_value)}</td>'
                 )
             return "<tr>" + "".join(row_cells) + "</tr>"
 
@@ -13783,32 +18566,53 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         </div>
         """
 
-    # Local Code 128 SVG (helper already used by the public report); the
-    # external service stays only as a fallback if encoding is impossible.
-    barcode_url = _code128b_data_uri(str(ref_no)) or f"https://barcode.tec-it.com/barcode.ashx?data={ref_no}&code=Code128&dpi=96&hidehrt=true"
+    # Barcode is drawn locally (no request to barcode.tec-it.com); the remote
+    # URL stays only as a fallback if the local encoder ever fails.
+    barcode_url = _code128b_data_uri(barcode_payload) or _code128b_data_uri(ref_no) or f"https://barcode.tec-it.com/barcode.ashx?data={ref_no}&code=Code128&dpi=96&hidehrt=true"
     if qr_token:
         # Dedicated, unauthenticated, read-only public page for this ONE report.
-        download_url = str(request.base_url).rstrip("/") + f"/public-report/{qr_token}"
+        download_url = _public_base_url(request) + f"/public-report/{qr_token}"
         qr_data = quote(download_url, safe="")
+        # Local QR (no external call); remote URL is only the fallback when no
+        # QR library (segno/qrcode) is installed on the server.
         qr_url = _local_qr_data_uri(download_url) or f"https://api.qrserver.com/v1/create-qr-code/?size=120x120&data={qr_data}"
     else:
         # Fail closed: never fall back to a guessable /report-download/{id}/{id} link.
         qr_url = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
     show_letterhead_bg = letterhead != 0
+    # Whole-report vertical shift (mm, + = down). Literal Python-computed
+    # values (no calc()/var()) so browser, print and WeasyPrint agree.
+    try:
+        _shift_mm = float(print_settings.get("report_shift_y_mm", 0) or 0)
+    except (TypeError, ValueError):
+        _shift_mm = 0.0
+    _shift_mm = max(-30.0, min(30.0, _shift_mm))
+    _top_pad_mm = round(max(0.0, 38.0 + _shift_mm), 2)
+    _bg_pos = "top center"  # letterhead never moves - only the report content shifts
+    try:
+        _po_bottom_mm = round(max(0.5, 5.0 + float(print_settings.get("printed_on_shift_y_mm", 0) or 0)), 2)
+    except (TypeError, ValueError):
+        _po_bottom_mm = 5.0
+    try:
+        _side_mm = round(float(print_settings.get("page_side_margin_mm", 15) or 15), 2)
+    except (TypeError, ValueError):
+        _side_mm = 15.0
+    _bc_w = int(print_settings.get("barcode_width_px", 220) or 220)
+    _bc_h = int(print_settings.get("barcode_height_px", 20) or 20)
 
     if show_letterhead_bg:
         screen_bg_css = (
             f"background-image: url('{letterhead_img_url}');\n"
             "                    background-size: 210mm 297mm;\n"
             "                    background-repeat: no-repeat;\n"
-            "                    background-position: top center;"
+            f"                    background-position: {_bg_pos};"
         )
         print_bg_css = (
             f"background-image: url('{letterhead_img_url}') !important;\n"
             "                         background-size: 210mm 297mm !important;\n"
             "                         background-repeat: no-repeat !important;\n"
-            "                         background-position: top center !important;"
+            f"                         background-position: {_bg_pos} !important;"
         )
         other_mode_link_html = f'<a href="/report-view/{patient_id}/{test_id}?letterhead=0" class="btn" style="background: #7c3aed; margin-right: 6px;">📄 Normal Print</a>'
         print_button_label = "🖨️ Letterhead Print"
@@ -13817,6 +18621,24 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         print_bg_css = "background-image: none !important;"
         other_mode_link_html = f'<a href="/report-letterhead-preview/{patient_id}/{test_id}" class="btn" style="background: #7c3aed; margin-right: 6px;">📄 Letterhead Print</a>'
         print_button_label = "🖨️ Normal Print"
+
+    _ps = print_settings
+    _note_css = (
+        ".report-test-note { "
+        f"margin: {int(_ps.get('note_margin_top_px', 10))}px {int(_ps.get('note_margin_right_px', 0))}px "
+        f"{int(_ps.get('note_margin_bottom_px', 0))}px {int(_ps.get('note_margin_left_px', 0))}px !important; "
+        f"padding: {int(_ps.get('note_padding_px', 0))}px !important; "
+        f"line-height: {float(_ps.get('note_line_height', 1.4))} !important; "
+        f"text-align: {_ps.get('note_text_align', 'left') if _ps.get('note_text_align', 'left') in ('left', 'center', 'right', 'justify') else 'left'} !important; "
+        + ("font-weight: 700 !important; " if _ps.get('note_bold') else "")
+        + ("border: 0.6px solid #666 !important; border-radius: 3px; " if _ps.get('note_border') else "")
+        + "} "
+        ".report-test-note * { font-size: var(--dynamic-category-note-font) !important; "
+        + ("font-weight: 700 !important; " if _ps.get('note_bold') else "")
+        + "} "
+        f".report-test-note th, .report-test-note td {{ padding: {int(_ps.get('note_table_cell_padding_px', 3))}px 6px !important; "
+        f"line-height: {float(_ps.get('note_line_height', 1.4))} !important; }}"
+    )
 
     return f"""
     <!DOCTYPE html>
@@ -13843,8 +18665,11 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 --dynamic-mlt-details-font: {print_settings['mlt_details_font_size_px']}px;
                 --dynamic-category-note-font: {print_settings['category_note_font_size']}px;
             }}
-            body {{ font-family: Verdana, Geneva, sans-serif !important; font-size: var(--dynamic-font-size); background: #f0f2f5; margin: 0; padding: 20px; color: #000; }}
-            .report-page, .report-page * {{ font-family: Verdana, Geneva, sans-serif !important; font-size: var(--dynamic-font-size) !important; }}
+            body {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; font-size: var(--dynamic-font-size); background: #f0f2f5; margin: 0; padding: 20px; color: #000; }}
+            body * {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; }}
+            /* Top toolbar (Back / Print buttons) is app UI, not report: normal font */
+            .action-bar, .action-bar * {{ font-family: 'Segoe UI', system-ui, -apple-system, Roboto, Arial, sans-serif !important; }}
+            .report-page, .report-page * {{ font-family: 'Courier New', Courier, 'Liberation Mono', 'Nimbus Mono PS', monospace !important; font-size: var(--dynamic-font-size) !important; }}
             .action-bar {{ max-width: 800px; margin: 0 auto 15px auto; background: white; padding: 10px 20px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }}
             .btn {{ background: #333; color: white; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; font-weight: bold; text-decoration: none; font-size: 13px; }}
             .btn:hover {{ background: #000; }}
@@ -13855,16 +18680,16 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 margin: 0 auto; 
                 background: white; 
                 {screen_bg_css}
-                padding: 38mm var(--dynamic-side-margin) 15mm var(--dynamic-side-margin); 
+                padding: {_top_pad_mm}mm var(--dynamic-side-margin) 15mm var(--dynamic-side-margin); 
                 box-sizing: border-box; 
                 box-shadow: 0 4px 15px rgba(0,0,0,0.15); 
                 position: relative; 
             }}
             
             .top-barcode-container {{ text-align: right; margin-bottom: 8px; }}
-            .top-barcode-container img {{ height: 30px; width: 155px; object-fit: fill; display: block; margin-left: auto; }}
+            .top-barcode-container img {{ height: {_bc_h}px; width: {_bc_w}px; object-fit: fill; display: block; margin-left: auto; }}
 
-            .patient-box {{ border: 1px solid #333; border-radius: 3px; padding: 10px 15px; margin-bottom: 12px; background: rgba(255,255,255,0.9); }}
+            .patient-box {{ border: none; border-radius: 0; padding: 4px 0; margin-bottom: 12px; background: transparent; }}
 
             /* Patient Details Box: table-layout AUTO (not fixed) so the
                browser/WeasyPrint's standard table layout algorithm sizes
@@ -13931,6 +18756,8 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                awkward blank gap before the notes/guidelines text below.
                This tightens the gap specifically in that case only -
                every other test's note spacing above is untouched. */
+            /* Description / notes box - admin-configurable at /print-settings. */
+            {_note_css}
             .fia-inline-row + .report-note, .fia-inline-row + .report-test-note, .fia-inline-row + .test-category-note, .fia-inline-row + .interpretation-note {{ margin-top: -5px; }}
 
             /* Tables typed into a Test Category's Notes / Description box
@@ -14067,7 +18894,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                when only its height is adjusted, instead of stretching. */
             .sig-img-new {{ 
                 width: auto;
-                max-width: 420px;
+                max-width: 700px;
                 object-fit: contain; 
                 display: block; 
             }}
@@ -14103,11 +18930,17 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             /* "Printed on" now sits directly under the MLT/signature
                block (not centered under the whole page), with a
                one-line gap, and no divider line above it. */
+            /* Pinned to the very bottom-left of the A4 sheet: it never moves
+               when the report is shifted up/down or the content length
+               changes (literal mm values so browser/print/WeasyPrint agree). */
             .printed-on-line {{
-                margin-top: 14px;
-                text-align: center;
+                position: absolute;
+                left: {_side_mm}mm;
+                bottom: {_po_bottom_mm}mm;
+                margin: 0;
+                text-align: left;
                 font-size: 8.5px !important;
-                font-weight: 700;
+                font-weight: 400 !important;
                 color: #000;
             }}
 
@@ -14126,7 +18959,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                        page 2 normally (no overflow:hidden anywhere). */
                     min-height: 296mm;
                     box-sizing: border-box;
-                    padding: 38mm 15mm 15mm 15mm; border: none; 
+                    padding: {_top_pad_mm}mm var(--dynamic-side-margin) 15mm var(--dynamic-side-margin); border: none; 
                     page-break-after: avoid; break-after: avoid;
                     page-break-inside: avoid; break-inside: avoid;
                     -webkit-print-color-adjust: exact; print-color-adjust: exact; 
@@ -14144,7 +18977,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 }}
                 .mobile-print .top-barcode-container {{ margin-bottom: 4px; }}
                 .mobile-print .patient-box {{ margin-bottom: 8px; }}
-                .mobile-print .printed-on-line {{ margin-top: 6px; }}
+                .mobile-print .printed-on-line {{ bottom: {max(0.5, _po_bottom_mm - 1)}mm; }}
             }}
         </style>
     </head>
@@ -14167,7 +19000,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
 
             {cancelled_report_banner_html}
 
-            <div class="patient-box">
+            <div class="patient-box"{_ps_shift_style("patient_box_shift_y_mm")}>
                 <table class="header-table">
                     <colgroup>
                         <col style="width:12%;">
@@ -14220,18 +19053,19 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 </table>
             </div>
 
-            <div class="test-title-bar">{test_name}</div>
+            <div class="test-title-bar"{_title_margin_style}>{test_name}</div>
+            {_hdr_spacer_html}
 
             <div class="{'fia-inline-row' if show_fia_graph else ''}">
                 <div class="{'fia-table-col' if show_fia_graph else ''}">
                     <table class="report-table">
                         <thead>
                             <tr>
-                                {f'<th style="width:{col_widths[0]:.2f}%;text-align:{align_inv};">Investigation</th>' if align_inv != "none" else ""}
-                                {f'<th style="width:{col_widths[1]:.2f}%;text-align:{align_res};">Result</th>' if align_res != "none" else ""}
-                                {f'<th style="width:{col_widths[2]:.2f}%;text-align:{align_flag};">Flag</th>' if align_flag != "none" else ""}
-                                {f'<th style="width:{col_widths[3]:.2f}%;text-align:{align_unit};">Unit</th>' if align_unit != "none" else ""}
-                                {f'<th style="width:{col_widths[4]:.2f}%;text-align:{align_ref};">Reference Range</th>' if align_ref != "none" else ""}
+                                {_hdr_th(col_widths[0], align_inv, "Investigation") if align_inv != "none" else ""}
+                                {_hdr_th(col_widths[1], align_res, "Result") if align_res != "none" else ""}
+                                {_hdr_th(col_widths[2], align_flag, "Flag") if align_flag != "none" else ""}
+                                {_hdr_th(col_widths[3], align_unit, "Unit") if align_unit != "none" else ""}
+                                {_hdr_th(col_widths[4], align_ref, "Reference Range") if align_ref != "none" else ""}
                             </tr>
                         </thead>
                         <tbody>
@@ -14242,6 +19076,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                 </div>
                 {fia_graph_only_html}
             </div>
+            {_rows_spacer_html}
 
             {("<div class='report-note'><b>Note:</b> " + comment_text + "</div>") if comment_text else ""}
             {test_notes_html}
@@ -14257,13 +19092,12 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
                         {critical_html}
                     </div>
                     <div class="sig-wrapper-new">
-                        <img src="{signature_img_url}" alt="MLT Signature" class="sig-img-new" style="{sig_img_inline_style}" onerror="this.style.display='none';">
-                        <b class="mlt-name">S.P.Jananga</b>
-                        <span class="mlt-details" style="color: #222;">Medical Laboratory Technologist (MLT)</span>
-                        <span class="mlt-details" style="color: #444;">SLMC No 2867</span>
-                        {"<div class=\"printed-on-line\">Printed on: " + printed_on + "</div>" if print_settings.get("show_printed_on", 1) else ""}
+                        {mlt_signature_html}
+                        {mlt_details_html}
                     </div>
                 </div>
+                {"<div class=\"printed-on-line\">Printed on: " + printed_on + "</div>" if print_settings.get("show_printed_on", 1) else ""}
+                {mlt_signature_abs_html}
             </div>
         </div>
 
@@ -14326,6 +19160,13 @@ def sales_analytics_page(
 
     start_date, end_date, label_start, label_end = _sales_analytics_date_range(preset, start_date, end_date)
 
+    # The Test-wise Count report now lives in Reports & Analytics. Old links
+    # and bookmarks to this tab are sent there with the same date range.
+    if view == "test":
+        return RedirectResponse(
+            url=f"/reports?report_type=test&start_date={quote(str(start_date or ''))}&end_date={quote(str(end_date or ''))}",
+            status_code=303)
+
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -14385,7 +19226,7 @@ def sales_analytics_page(
                    p.doctor as doctor_code, COALESCE(d.name, p.doctor, 'Not Specified') as doctor_name,
                    COALESCE(p.center, p.collecting_center, 'Main Branch') as center_name,
                    GROUP_CONCAT(COALESCE(NULLIF(t.test_code, ''), t.test_name), ', ') as tests_performed,
-                   SUM(COALESCE(pat.price_override, t.price, 0)) as amount
+                   SUM({_OS_SALES_PRICE}) as amount
             FROM patients p
             JOIN patient_assigned_tests pat ON pat.patient_id = p.id
             JOIN tests t ON t.id = pat.test_id
@@ -14409,7 +19250,7 @@ def sales_analytics_page(
             SELECT p.doctor as doctor_code, COALESCE(d.name, p.doctor, 'Not Specified') as doctor_name,
                    COUNT(DISTINCT p.id) as patient_count,
                    COUNT(pat.id) as tests_count,
-                   SUM(COALESCE(pat.price_override, t.price, 0)) as revenue,
+                   SUM({_OS_SALES_PRICE}) as revenue,
                    COALESCE(d.commission_rate, 0) as commission_rate
             FROM patients p
             JOIN patient_assigned_tests pat ON pat.patient_id = p.id
@@ -14430,7 +19271,7 @@ def sales_analytics_page(
             SELECT COALESCE(p.center, p.collecting_center, 'Main Branch') as center_name,
                    COUNT(DISTINCT p.id) as patient_count,
                    COUNT(pat.id) as tests_dispatched,
-                   SUM(COALESCE(pat.price_override, t.price, 0)) as billing
+                   SUM({_OS_SALES_PRICE}) as billing
             FROM patients p
             JOIN patient_assigned_tests pat ON pat.patient_id = p.id
             JOIN tests t ON t.id = pat.test_id
@@ -14441,25 +19282,6 @@ def sales_analytics_page(
         center_summary_rows = cursor.fetchall()
     except Exception:
         center_summary_rows = []
-
-    # ---- Test-wise detail (one row per test performed, cancelled bills excluded) ----
-    test_detail_rows = []
-    try:
-        cursor.execute(f"""
-            SELECT t.id as test_id, t.test_name, COALESCE(pat.price_override, t.price, 0) as price,
-                   p.id as patient_id, p.title, p.name, p.created_at, p.manual_bill_no,
-                   COALESCE(d.name, p.doctor, 'Not Specified') as doctor_name,
-                   COALESCE(p.center, p.collecting_center, 'Main Branch') as center_name
-            FROM patients p
-            JOIN patient_assigned_tests pat ON pat.patient_id = p.id
-            JOIN tests t ON t.id = pat.test_id
-            LEFT JOIN doctors d ON d.code = p.doctor
-            {where_sql}
-            ORDER BY t.test_name COLLATE NOCASE, p.id DESC
-        """, where_params)
-        test_detail_rows = cursor.fetchall()
-    except Exception:
-        test_detail_rows = []
 
     # ---- Cancelled bills (dedicated audit tab) ----
     cancelled_rows = []
@@ -14499,7 +19321,7 @@ def sales_analytics_page(
     # Shared helper for the detailed doctor-wise / center-wise views: renders one
     # bill row using the exact same 7-column structure as the main sales table.
     def _detail_bill_row_html(r):
-        ref_no = f"MED-{r['patient_id']:04d}"
+        ref_no = f"{REF_PREFIX}-{r['patient_id']:04d}"
         display_ref_no = f"{ref_no} / {r['manual_bill_no']}" if r["manual_bill_no"] else ref_no
         date_str = str(r["created_at"] or "").split(" ")[0]
         patient_name = f"{r['title'] or ''} {r['name'] or ''}".strip()
@@ -14601,90 +19423,12 @@ def sales_analytics_page(
         </tr>
         """
 
-    elif view == "test":
-        table_title = "Test-wise Count & Detailed Report"
-        table_header_html = "<th>Date</th><th>Invoice/Lab No</th><th>Patient Name</th><th>Test</th><th>Doctor</th><th>Center</th><th style='text-align:right;'>Price (LKR)</th>"
-        body_rows = ""
-        grouped_tests = {}
-        for _r in test_detail_rows:
-            grouped_tests.setdefault((_r["test_id"], _r["test_name"]), []).append(_r)
-        total_test_count = 0
-        total_test_amount = 0.0
-        # Summary of every test first (count + revenue), then the details below.
-        summary_rows_html = ""
-        for (_tid, _tname), _items in sorted(grouped_tests.items(), key=lambda kv: (-len(kv[1]), str(kv[0][1]).lower())):
-            _amt = sum((i["price"] or 0) for i in _items)
-            summary_rows_html += f"""
-            <tr>
-                <td colspan="3" style="padding:7px 10px; border-bottom:1px solid var(--border-color); font-weight:bold;">{html.escape(str(_tname or ''))}</td>
-                <td style="padding:7px 10px; border-bottom:1px solid var(--border-color); text-align:center; font-weight:bold;">{len(_items)}</td>
-                <td colspan="2" style="padding:7px 10px; border-bottom:1px solid var(--border-color); color: var(--text-muted);">time(s) performed</td>
-                <td style="padding:7px 10px; border-bottom:1px solid var(--border-color); text-align:right;">{_amt:,.2f}</td>
-            </tr>
-            """
-        if summary_rows_html:
-            body_rows += f"""
-            <tr style="background:#0f4c81;">
-                <td colspan="3" style="padding:9px 10px; color:white; font-weight:bold;">TEST SUMMARY</td>
-                <td style="padding:9px 10px; color:white; font-weight:bold; text-align:center;">Count</td>
-                <td colspan="2" style="padding:9px 10px;"></td>
-                <td style="padding:9px 10px; color:white; font-weight:bold; text-align:right;">Amount (LKR)</td>
-            </tr>
-            {summary_rows_html}
-            <tr><td colspan="7" style="padding:10px;"></td></tr>
-            """
-        for (_tid, _tname), _items in sorted(grouped_tests.items(), key=lambda kv: str(kv[0][1]).lower()):
-            _amt = sum((i["price"] or 0) for i in _items)
-            total_test_count += len(_items)
-            total_test_amount += _amt
-            body_rows += f"""
-            <tr style="background: rgba(15,76,129,0.10);">
-                <td colspan="7" style="padding:10px; border-bottom:1px solid var(--border-color); font-weight:bold; color:#0f4c81;">
-                    {html.escape(str(_tname or ''))} &mdash; {len(_items)} time(s) performed &middot; Revenue: LKR {_amt:,.2f}
-                </td>
-            </tr>
-            """
-            for i in _items:
-                _ref = f"MED-{i['patient_id']:04d}"
-                _disp = f"{_ref} / {i['manual_bill_no']}" if i["manual_bill_no"] else _ref
-                _date = str(i["created_at"] or "").split(" ")[0].split("T")[0]
-                _pname = f"{i['title'] or ''} {i['name'] or ''}".strip()
-                body_rows += f"""
-                <tr>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color);">{_date}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color);">{_disp}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color); font-weight:bold;">{html.escape(_pname)}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color);">{html.escape(str(_tname or ''))}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color);">{html.escape(i['doctor_name'] or 'Not Specified')}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color);">{html.escape(i['center_name'] or 'Main Branch')}</td>
-                    <td style="padding:8px 10px; border-bottom:1px solid var(--border-color); text-align:right;">{(i['price'] or 0):,.2f}</td>
-                </tr>
-                """
-            body_rows += f"""
-            <tr style="font-weight:bold; background: rgba(15,76,129,0.04);">
-                <td colspan="6" style="padding:8px 10px; text-align:right; border-bottom:2px solid var(--border-color);">Subtotal &mdash; {html.escape(str(_tname or ''))} ({len(_items)})</td>
-                <td style="padding:8px 10px; text-align:right; border-bottom:2px solid var(--border-color);">{_amt:,.2f}</td>
-            </tr>
-            """
-        if not grouped_tests:
-            body_rows = '<tr><td colspan="7" style="padding:20px; text-align:center; color: var(--text-muted);">No tests found for the selected filters.</td></tr>'
-        footer_html = f"""
-        <tr style="font-weight:bold; background: rgba(15,76,129,0.06);">
-            <td colspan="6" style="padding:10px; text-align:right;">TOTAL TESTS PERFORMED</td>
-            <td style="padding:10px; text-align:right;">{total_test_count}</td>
-        </tr>
-        <tr style="font-weight:bold; background: rgba(15,76,129,0.06);">
-            <td colspan="6" style="padding:10px; text-align:right;">TOTAL AMOUNT (LKR)</td>
-            <td style="padding:10px; text-align:right;">{total_test_amount:,.2f}</td>
-        </tr>
-        """
-
     elif view == "cancelled":
         table_title = "Cancelled Invoices (Audit)"
         table_header_html = "<th>Date / Time</th><th>Invoice / Lab No</th><th>Patient Name</th><th>Doctor Name</th><th>Collecting Center</th><th style='text-align:right;'>Cancelled Bill Amount (LKR)</th>"
         body_rows = ""
         for r in cancelled_rows:
-            ref_no = f"MED-{r['patient_id']:04d}"
+            ref_no = f"{REF_PREFIX}-{r['patient_id']:04d}"
             display_ref_no = f"{ref_no} / {r['manual_bill_no']}" if r["manual_bill_no"] else ref_no
             date_str = str(r["created_at"] or "")
             patient_name = f"{r['title'] or ''} {r['name'] or ''}".strip()
@@ -14713,7 +19457,7 @@ def sales_analytics_page(
         table_header_html = "<th>Date</th><th>Invoice/Lab No</th><th>Patient Name</th><th>Test(s) Performed</th><th>Doctor</th><th>Center</th><th style='text-align:right;'>Amount (LKR)</th>"
         body_rows = ""
         for r in sales_rows:
-            ref_no = f"MED-{r['patient_id']:04d}"
+            ref_no = f"{REF_PREFIX}-{r['patient_id']:04d}"
             display_ref_no = f"{ref_no} / {r['manual_bill_no']}" if r["manual_bill_no"] else ref_no
             date_str = str(r["created_at"] or "").split(" ")[0]
             patient_name = f"{r['title'] or ''} {r['name'] or ''}".strip()
@@ -14774,6 +19518,7 @@ def sales_analytics_page(
             .report-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; border-bottom: 2px solid var(--border-color); padding-bottom: 12px; }}
             table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
             th {{ padding: 10px; font-size: 12.5px; color: white; background: var(--header-bg); text-align: left; }}
+            {_RPT_FLAT_CSS}
             @media print {{
                 .no-print {{ display: none !important; }}
                 body {{ background: white; color: black; }}
@@ -14827,7 +19572,6 @@ def sales_analytics_page(
                 <a href="{_view_link('table')}" class="tab-link {'active' if view == 'table' else ''}">📋 Sales Table</a>
                 <a href="{_view_link('doctor')}" class="tab-link {'active' if view == 'doctor' else ''}">👨‍⚕️ Doctor-wise Details</a>
                 <a href="{_view_link('center')}" class="tab-link {'active' if view == 'center' else ''}">🏥 Center-wise Details</a>
-                <a href="{_view_link('test')}" class="tab-link {'active' if view == 'test' else ''}">🧪 Test-wise Count</a>
                 <a href="{_view_link('cancelled')}" class="tab-link cancelled-tab {'active' if view == 'cancelled' else ''}">🚫 Cancelled Invoices</a>
             </div>
 
@@ -14874,7 +19618,6 @@ def sales_analytics_page(
     </body>
     </html>
     """
-
 
 # =============================================================
 # WHATSAPP MARKETING / FESTIVAL BROADCAST
@@ -15104,6 +19847,7 @@ def whatsapp_marketing_page(request: Request, q: str = ""):
             th {{ text-align: left; padding: 10px; background: #f1f5f9; font-size: 13px; color: #334155; }}
             #mkt-progress {{ display:none; margin-top:10px; color:#15803d; font-weight:700; font-size:13px; }}
             .sel-bar {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; font-size:13px; color:#475569; flex-wrap:wrap; gap:6px; }}
+            {_STD_PAGE_CSS}
         </style>
     </head>
     <body>
@@ -15125,7 +19869,7 @@ def whatsapp_marketing_page(request: Request, q: str = ""):
                     <button type="button" class="tpl-btn" onclick="applyTemplate('offer')"><i class="fa-solid fa-tag"></i> Special Offer / Checkup</button>
                 </div>
 
-                <textarea id="mkt-msg" placeholder="Type your message here... Use {{name}} to insert the patient's name."></textarea>
+                <textarea id="mkt-msg" placeholder="Type your message here... Use {{name}} to insert the patient's name.">Dear {{name}},\n\n\n\nThank you for choosing Medistar Medical Laboratory.\n— Medistar Medical Laboratory</textarea>
                 <div style="margin:10px 0; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                     <input type="hidden" id="mkt-image-url" value="">
                     <label style="background:#f1f5f9; border:1px dashed #94a3b8; padding:8px 14px; border-radius:8px; cursor:pointer; font-size:13px; font-weight:600; color:#475569;">
@@ -15364,8 +20108,7 @@ async def marketing_upload(request: Request, file: UploadFile = File(...)):
         conn.commit()
         media_id = cur.lastrowid
         base = str(request.base_url).rstrip("/")
-        # WhatsApp/Meta must fetch the image over public HTTPS; behind a proxy
-        # base_url can come back as http://, so upgrade it for non-local hosts.
+        # Meta/WhatsApp must fetch the image over public HTTPS; upgrade http:// behind proxies.
         if base.startswith("http://") and not any(h in base for h in ("localhost", "127.0.0.1")):
             base = "https://" + base[len("http://"):]
         return JSONResponse({"ok": True, "url": f"{base}/marketing-media/{media_id}", "id": media_id})
