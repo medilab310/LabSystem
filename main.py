@@ -799,6 +799,8 @@ DEFAULT_PRINT_SETTINGS = {
     "test_title_shift_y_mm": 0,
     "table_header_shift_y_mm": 0,
     "table_rows_shift_y_mm": 0,
+    # Draw the outline box around the patient details block (1 = box, 0 = no box)
+    "patient_box_border": 1,
 }
 
 
@@ -827,7 +829,8 @@ def get_print_settings() -> dict:
                    note_padding_px, note_line_height, note_text_align, note_bold, note_border, note_table_cell_padding_px,
                    report_shift_y_mm, report_shift_letterhead, barcode_width_px, barcode_height_px,
                    printed_on_shift_y_mm, show_mlt_signature_normal,
-                   patient_box_shift_y_mm, test_title_shift_y_mm, table_header_shift_y_mm, table_rows_shift_y_mm
+                   patient_box_shift_y_mm, test_title_shift_y_mm, table_header_shift_y_mm, table_rows_shift_y_mm,
+                   patient_box_border
             FROM system_print_settings WHERE id = 1
         """)
         row = cursor.fetchone()
@@ -869,7 +872,7 @@ _PS_NUM_SPEC = {
     "table_header_shift_y_mm": (-30, 30, "f1"), "table_rows_shift_y_mm": (-30, 30, "f1"),
 }
 _PS_BOOL_KEYS = ("default_letterhead", "show_printed_on", "show_mlt_signature", "show_mlt_details", "note_show",
-                 "note_bold", "note_border", "show_mlt_signature_normal")
+                 "note_bold", "note_border", "show_mlt_signature_normal", "patient_box_border")
 _PS_TEXT_KEYS = {"mlt_name": 80, "mlt_designation": 80, "mlt_reg_no": 60}
 
 
@@ -3259,6 +3262,7 @@ def init_db():
         "ALTER TABLE system_print_settings ADD COLUMN test_title_shift_y_mm REAL DEFAULT 0",
         "ALTER TABLE system_print_settings ADD COLUMN table_header_shift_y_mm REAL DEFAULT 0",
         "ALTER TABLE system_print_settings ADD COLUMN table_rows_shift_y_mm REAL DEFAULT 0",
+        "ALTER TABLE system_print_settings ADD COLUMN patient_box_border INTEGER DEFAULT 1",
     ):
         try:
             cursor.execute(_col_sql)
@@ -16797,6 +16801,7 @@ def _render_print_settings_page(s, success_banner):
          _ps_toggle(s, "note_border", "Draw a border around the box", "fa-border-all"))
     card("fa-id-card", "Patient Box &amp; Page", "Patient details, margins, footer space",
          F("patient_box_font_size_px", "Patient Box Font (px)", "Name, age, reference no", 7, 16, 1) +
+         _ps_toggle(s, "patient_box_border", "Show box around patient details", "fa-border-all") +
          F("patient_box_padding_px", "Patient Box Padding (px)", "Vertical space inside the box", 0, 15, 1) +
          F("page_side_margin_mm", "Page Side Margins (mm)", "Left and right printable margin", 5, 30, 1) +
          F("footer_gap_px", "Footer Gap (px)", "Space above the QR / signature footer", 0, 60, 1))
@@ -17039,6 +17044,7 @@ _PS_PAGE_TEMPLATE = r"""<!DOCTYPE html>
   [].forEach.call(tb.querySelectorAll('thead th'),function(c){c.style.position='relative';c.style.top=(num('table_header_shift_y_mm')*mm)+'px';});
   [].forEach.call(tb.querySelectorAll('tbody td'),function(c){c.style.position='relative';c.style.top=(num('table_rows_shift_y_mm')*mm)+'px';});
   [].forEach.call(pt.children,function(c){c.style.padding=pp+'px 4px';});
+  pt.style.border=on('patient_box_border')?'1px solid #000':'0';pt.style.borderRadius=on('patient_box_border')?'4px':'0';pt.style.padding=on('patient_box_border')?'3px 6px':'0';
   document.getElementById('pv_ft').style.paddingTop=(num('footer_gap_px')*K)+'px';
   var sg=document.getElementById('pv_sig');
   sg.style.height=(num('sig_img_height_px')*K)+'px';
@@ -17187,6 +17193,7 @@ async def print_settings_save(request: Request):
     test_title_shift_y_mm = round(_clamp(form_data.get("test_title_shift_y_mm"), -30, 30, D["test_title_shift_y_mm"]), 1)
     table_header_shift_y_mm = round(_clamp(form_data.get("table_header_shift_y_mm"), -30, 30, D["table_header_shift_y_mm"]), 1)
     table_rows_shift_y_mm = round(_clamp(form_data.get("table_rows_shift_y_mm"), -30, 30, D["table_rows_shift_y_mm"]), 1)
+    patient_box_border = 1 if form_data.get("patient_box_border") else 0
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -17205,6 +17212,7 @@ async def print_settings_save(request: Request):
             report_shift_y_mm = ?, report_shift_letterhead = ?, barcode_width_px = ?, barcode_height_px = ?,
             printed_on_shift_y_mm = ?, show_mlt_signature_normal = ?,
             patient_box_shift_y_mm = ?, test_title_shift_y_mm = ?, table_header_shift_y_mm = ?, table_rows_shift_y_mm = ?,
+            patient_box_border = ?,
             updated_at = ?
         WHERE id = 1
     """, (row_padding_px, base_font_size_px, header_font_size_px, line_height,
@@ -17220,6 +17228,7 @@ async def print_settings_save(request: Request):
           report_shift_y_mm, report_shift_letterhead, barcode_width_px, barcode_height_px,
           printed_on_shift_y_mm, show_mlt_signature_normal,
           patient_box_shift_y_mm, test_title_shift_y_mm, table_header_shift_y_mm, table_rows_shift_y_mm,
+          patient_box_border,
           now_colombo().isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
@@ -17251,6 +17260,7 @@ def print_settings_reset(request: Request):
             report_shift_y_mm = ?, report_shift_letterhead = ?, barcode_width_px = ?, barcode_height_px = ?,
             printed_on_shift_y_mm = ?, show_mlt_signature_normal = ?,
             patient_box_shift_y_mm = ?, test_title_shift_y_mm = ?, table_header_shift_y_mm = ?, table_rows_shift_y_mm = ?,
+            patient_box_border = ?,
             updated_at = ?
         WHERE id = 1
     """, (d["row_padding_px"], d["base_font_size_px"], d["header_font_size_px"],
@@ -17266,6 +17276,7 @@ def print_settings_reset(request: Request):
           d["report_shift_y_mm"], d["report_shift_letterhead"], d["barcode_width_px"], d["barcode_height_px"],
           d["printed_on_shift_y_mm"], d["show_mlt_signature_normal"],
           d["patient_box_shift_y_mm"], d["test_title_shift_y_mm"], d["table_header_shift_y_mm"], d["table_rows_shift_y_mm"],
+          d["patient_box_border"],
           now_colombo().isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
@@ -18619,7 +18630,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             .top-barcode-container {{ text-align: right; margin-bottom: 8px; }}
             .top-barcode-container img {{ height: {_bc_h}px; width: {_bc_w}px; object-fit: fill; display: block; margin-left: auto; }}
 
-            .patient-box {{ border: none; border-radius: 0; padding: 4px 0; margin-bottom: 12px; background: transparent; }}
+            .patient-box {{ {('border: 1px solid #000; border-radius: 4px; padding: 4px 8px;' if print_settings.get('patient_box_border', 1) else 'border: none; border-radius: 0; padding: 4px 0;')} margin-bottom: 12px; background: transparent; }}
 
             /* Patient Details Box: table-layout AUTO (not fixed) so the
                browser/WeasyPrint's standard table layout algorithm sizes
