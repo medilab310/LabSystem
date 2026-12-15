@@ -2107,10 +2107,8 @@ def login_page(error: str = ""):
   @keyframes cardIn { from { opacity:0; transform:translateY(14px) scale(.985); } to { opacity:1; transform:none; } }
   @media (prefers-reduced-motion:reduce) { .login-card { animation:none; } }
   .card-top { background:linear-gradient(90deg,var(--a1),var(--a2)); padding:18px 20px 14px; text-align:center; color:#fff; }
-  /* Logo sits in a rounded white panel that sizes itself to the logo's own
-     shape (wide, tall or square) - nothing is cropped by a circle any more. */
-  .logo-panel { display:flex; align-items:center; justify-content:center; width:100%; margin:0 auto 12px; padding:14px 18px; background:#fff; border-radius:16px; box-shadow:0 6px 18px rgba(0,0,0,.18), inset 0 0 0 1px rgba(15,59,143,.08); }
-  .login-logo { display:block; width:auto; height:auto; max-width:100%; max-height:165px; object-fit:contain; }
+  /* Original Medistar login logo: centered circular white badge. */
+  .login-logo { display:block; width:180px; height:180px; object-fit:contain; margin:0 auto 10px; background:#fff; border-radius:50%; padding:10px; }
   .card-top h2 { margin:0; font-size:17px; font-weight:800; letter-spacing:.5px; }
   .card-top p { margin:4px 0 0; font-size:12.5px; opacity:.9; }
   .card-body { padding:20px 24px 22px; }
@@ -2138,13 +2136,13 @@ def login_page(error: str = ""):
   .tagline .sv { color:#fecaca; animation:beat 1.6s ease-in-out infinite; }
   @keyframes beat { 0%,100% { transform:scale(1); } 50% { transform:scale(1.25); } }
   @media (prefers-reduced-motion:reduce) { .tagline .sv { animation:none; } }
-  @media (max-width:420px) { .card-body { padding:22px 18px 22px; } .logo-panel { padding:10px 12px; } .login-logo { max-height:120px; } }
+  @media (max-width:420px) { .card-body { padding:22px 18px 22px; } .login-logo { width:140px; height:140px; } }
 </style>
 </head>
 <body>
   <div class="login-card">
     <div class="card-top">
-      <div class="logo-panel"><img src="/logo.png" alt="Medistar Medical Laboratory Logo" class="login-logo" width="400" height="150" fetchpriority="high" decoding="async" onerror="this.parentNode.style.display='none'"></div>
+      <img src="/logo.png" alt="Medistar Medical Laboratory Logo" class="login-logo">
       <h2>MEDISTAR MEDICAL LABORATORY</h2>
       <p>Patient &amp; Laboratory Report Management System</p>
     </div>
@@ -7450,6 +7448,10 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
             <form id="regForm" action="/add-patient" method="post" onsubmit="return confirmNoTests()">
                 <div class="reg-grid">
                     <div class="form-group">
+                        <label>Manual Bill No.:</label>
+                        <input type="text" name="manual_bill_no" id="manualBillInput" inputmode="numeric" maxlength="4" pattern="[0-9]{{1,4}}" placeholder="e.g. 042">
+                    </div>
+                    <div class="form-group">
                         <label>Phone Number:</label>
                         <input type="text" name="phone" id="phoneInput" placeholder="0771234567" inputmode="tel" autocomplete="off" autofocus oninput="onPhoneInput()" onblur="onPhoneInput()">
                     </div>
@@ -7484,10 +7486,6 @@ body {{ font-family: 'Inter','Segoe UI',Arial,sans-serif; font-size: 14px; paddi
                             <option value="Male">Male</option>
                             <option value="Female">Female</option>
                         </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Manual Bill No.:</label>
-                        <input type="text" name="manual_bill_no" id="manualBillInput" inputmode="numeric" maxlength="4" pattern="[0-9]{{1,4}}" placeholder="e.g. 042">
                     </div>
                     <div class="form-group span2">
                         <label>Referred Doctor:</label>
@@ -17973,8 +17971,8 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
 
     ref_no = f"{REF_PREFIX}-{patient.get('id', 0):04d}"
     manual_bill_no = str(patient.get("manual_bill_no") or "").strip()
-    # Keep the existing reference number unchanged when no manual bill was
-    # entered; otherwise append it exactly once using the requested slash.
+    # Preserve the original report order: system reference first, then
+    # the manually entered bill number (for example: MED-0001 / 042).
     display_ref_no = f"{ref_no} / {manual_bill_no}" if manual_bill_no else ref_no
 
     is_cancelled_bill = bool(patient.get("is_cancelled"))
