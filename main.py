@@ -2411,26 +2411,8 @@ ABST_SECTION_MARKERS = ("abst", "antibiotic", "sensitivity", "sensitivities", "s
 # box for a test (so e.g. "High Sensitivity CRP" never gets one).
 ABST_STRONG_MARKERS = ("abst", "antibiotic")
 
-# Small script dropped inside a result-entry form: typing "No growth" in any
-# result box ticks "Hide ABST" automatically (the operator can still untick).
-ABST_AUTO_TICK_JS = r"""
-<script>
-(function(){
-  var s = document.currentScript; if (!s) return;
-  var form = s.closest('form'); if (!form) return;
-  var box = form.querySelector('input[type=checkbox][name^="hide_abst"]');
-  if (!box || box.disabled) return;
-  var touched = false;
-  box.addEventListener('change', function(){ touched = true; });
-  var re = /no\s*growth|nil\s*growth|no\s*organisms?|sterile/i;
-  form.addEventListener('input', function(e){
-    var t = e.target;
-    if (touched || !t || t.type !== 'text') return;
-    if (re.test(t.value || '')) box.checked = true;
-  });
-})();
-</script>
-"""
+# ABST visibility is a manual operator choice; no result text is auto-detected.
+ABST_AUTO_TICK_JS = ""
 
 
 def test_is_culture(test_name) -> bool:
@@ -11936,9 +11918,30 @@ def test_entry_page(patient_id: int, test_id: int):
         """
         _pf_rr = _prefetch_ref_ranges(cursor, [_pp["id"] for _pp in params])
         _pf_pr = _prefetch_param_results(cursor, patient_id, test_id)
+        _abst_toggle_inserted = False
+        _abst_is_applicable = (test_is_culture(t_name) or test_has_abst_params(cursor, test_id))
+        _abst_current_hide = 0
+        if _abst_is_applicable:
+            try:
+                cursor.execute("SELECT COALESCE(hide_abst, 0) AS h FROM patient_assigned_tests WHERE patient_id = ? AND test_id = ? LIMIT 1", (patient_id, test_id))
+                _abst_state_row = cursor.fetchone()
+                _abst_current_hide = int(_abst_state_row["h"] or 0) if _abst_state_row else 0
+            except Exception:
+                _abst_current_hide = 0
         for p in params:
             p_id_param = p["id"]
             p_name_val = p["p_name"]
+            if _abst_is_applicable and not _abst_toggle_inserted and is_abst_section_marker(p_name_val):
+                param_form_html += f"""
+                <div style="grid-column:1 / -1; margin:12px 0 8px; padding:9px 12px; background:#fff7ed; border:1px solid #fed7aa; border-radius:7px;">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;color:#9a3412;cursor:pointer;">
+                        <input type="checkbox" name="hide_abst" value="1" {'checked' if _abst_current_hide else ''} style="width:16px;height:16px;margin:0;" onchange="fetch('/set-abst-visibility/{patient_id}/{test_id}',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:'hide='+(this.checked?'1':'0')}});">
+                        <span><i class="fa-solid fa-eye-slash"></i> Hide below section in report</span>
+                    </label>
+                    <div style="font-size:11px;color:#a16207;margin:4px 0 0 24px;">This option hides the ABST / antibiotic sensitivity section below this point in the printed report.</div>
+                </div>
+                """
+                _abst_toggle_inserted = True
             # Structural spacer parameters are intentionally preserved in the
             # database and final report, but hidden from Result Entry.
             if str(p_name_val or "").strip() in {"", ".", "-", "_"}:
@@ -12085,38 +12088,11 @@ def test_entry_page(patient_id: int, test_id: int):
         </script>
     """
 
-    # ---- Culture & Sensitivity: "Hide ABST" toggle ----
-    # Only surfaced for culture/sensitivity tests, identified by test name
-    # (this database has no separate test-type flag to key off).
-    _t_name_lower = str(t_name or "").lower()
-    is_culture_test = any(k in _t_name_lower for k in ("culture", "sensitivity", "abst", "c/s", "c & s")) or test_has_abst_params(cursor, test_id)
+    # ABST visibility control is rendered inline immediately before the first
+    # Antibiotic/ABST parameter row (not as a separate banner above the form).
+    # It remains available after results are saved so the print layout can be
+    # adjusted without unlocking or changing any result values.
     abst_toggle_html = ""
-    if is_culture_test:
-        current_hide_abst = 0
-        try:
-            cursor.execute(
-                "SELECT COALESCE(hide_abst, 0) AS hide_abst FROM patient_assigned_tests WHERE patient_id = ? AND test_id = ?",
-                (patient_id, test_id)
-            )
-            _abst_row = cursor.fetchone()
-            if _abst_row:
-                current_hide_abst = int(_abst_row["hide_abst"] or 0)
-        except Exception:
-            current_hide_abst = 0
-
-        abst_toggle_html = f"""
-        <div style="background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:12px 16px; margin-bottom:16px;">
-            <label style="display:flex; align-items:center; gap:10px; cursor:{"not-allowed" if has_results else "pointer"}; font-size:13.5px; font-weight:600; color:#9a3412;">
-                <input type="checkbox" name="hide_abst" value="1"{" checked" if current_hide_abst else ""}{" disabled" if has_results else ""} style="width:17px; height:17px; margin:0;">
-                <span><i class="fa-solid fa-flask-vial"></i> Hide ABST Section (No Growth / Not Applicable)</span>
-            </label>
-            <div style="font-size:11.5px; color:#b45309; margin-top:6px; padding-left:27px;">
-                When ticked, the antibiotic susceptibility grid is omitted from the printed report, keeping &ldquo;No Growth&rdquo; reports clean.
-                Typing &ldquo;No growth&rdquo; in a result box ticks this automatically.
-            </div>
-        </div>
-        {ABST_AUTO_TICK_JS}
-        """
 
     # Save button OR Locked Warning Message
     if has_results:
@@ -12302,8 +12278,7 @@ def test_entry_page(patient_id: int, test_id: int):
                 
                 <form action="/save-specific-test/{patient_id}/{test_id}" method="post">
                     {critical_box_html}
-                    {abst_toggle_html}
-                    {auto_calc_toggle_html}
+                        {auto_calc_toggle_html}
                     {param_form_html}
                     {save_action_html}
                 </form>
@@ -12808,7 +12783,29 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                         <span>Parameter</span><span>Result</span><span style="text-align:center;">Bold</span><span>Unit</span><span>Ref. Range</span>
                     </div>
                     <div style="display: grid; gap: 4px; margin-bottom: 8px;">"""
+                    _abst_toggle_inserted = False
+                    _abst_is_applicable = test_is_culture(t_name) or test_has_abst_params(cursor, t_id)
+                    _abst_current_hide = 0
+                    if _abst_is_applicable:
+                        try:
+                            cursor.execute("SELECT COALESCE(hide_abst, 0) AS h FROM patient_assigned_tests WHERE id = ?", (assigned_id,))
+                            _abst_state_row = cursor.fetchone()
+                            _abst_current_hide = int(_abst_state_row["h"] or 0) if _abst_state_row else 0
+                        except Exception:
+                            _abst_current_hide = 0
                     for p_id_param, p_name_val, default_val, p_val, unit_val, selected_ref, p_bold in param_values:
+                        if _abst_is_applicable and not _abst_toggle_inserted and is_abst_section_marker(p_name_val):
+                            categories_html += f"""
+                            <div style="grid-column:1 / -1; margin:12px 0 8px; padding:9px 12px; background:#fff7ed; border:1px solid #fed7aa; border-radius:7px;">
+                                <input type="hidden" name="abst_present_{assigned_id}" value="1">
+                                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;color:#9a3412;cursor:pointer;">
+                                    <input type="checkbox" name="hide_abst_{assigned_id}" value="1" {'checked' if _abst_current_hide else ''} style="width:16px;height:16px;margin:0;" onchange="fetch('/set-abst-visibility/{p_id}/{t_id}',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:'hide='+(this.checked?'1':'0')}});">
+                                    <span><i class="fa-solid fa-eye-slash"></i> Hide below section in report</span>
+                                </label>
+                                <div style="font-size:11px;color:#a16207;margin:4px 0 0 24px;">This option hides the ABST / antibiotic sensitivity section below this point in the printed report.</div>
+                            </div>
+                            """
+                            _abst_toggle_inserted = True
                         final_val = p_val if p_val != "" else default_val
 
                         bold_disabled = ' disabled' if has_results else ''
@@ -12840,28 +12837,6 @@ def patient_results(request: Request, patient_id: int, updated: Optional[str] = 
                     </div>
                     """
                 
-                # --- CULTURE / ABST VISIBILITY TOGGLE ---
-                # Only rendered for culture-type tests. The hidden companion
-                # field lets the save handler distinguish "unticked" from
-                # "not on screen", since unchecked boxes submit nothing.
-                if test_is_culture(t_name) or test_has_abst_params(cursor, t_id):
-                    try:
-                        cursor.execute("SELECT COALESCE(hide_abst, 0) AS h FROM patient_assigned_tests WHERE id = ?", (assigned_id,))
-                        _h_row = cursor.fetchone()
-                        _hide_abst_checked = "checked" if (_h_row and int(_h_row["h"] or 0)) else ""
-                    except Exception:
-                        _hide_abst_checked = ""
-                    categories_html += f"""
-                    <div style="margin-top: 8px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 7px 10px;">
-                        <input type="hidden" name="abst_present_{assigned_id}" value="1">
-                        <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; font-weight:600; color:#92400e; cursor:pointer;">
-                            <input type="checkbox" name="hide_abst_{assigned_id}" value="1" {_hide_abst_checked} style="width:15px; height:15px; accent-color:#b45309; cursor:pointer;">
-                            Hide ABST Section (No Growth)
-                        </label>
-                    </div>
-                    {ABST_AUTO_TICK_JS}
-                    """
-
                 # --- TEST COMMENT / REMARK BOX WITH FORMATTING TOOLBAR ---
                 categories_html += f"""
                 <div style="margin-top: 12px; border-top: 1px dashed #cbd5e1; padding-top: 10px;">
@@ -18255,38 +18230,9 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         critical_html = ""
     in_abst_section = False
 
-    # Auto-hide: a culture test whose ABST block was never filled in (nothing
-    # entered under the ABST heading) prints without the empty ABST table,
-    # even if the operator forgot to tick "Hide ABST".
-    if params and not hide_abst_flag and test_is_culture(test_name):
-        try:
-            _seen_heading = False
-            _abst_param_ids = []
-            for _pp in params:
-                _pd = dict(_pp)
-                _pn = str(_pd.get(name_col) or "").strip()
-                if not _seen_heading:
-                    if is_abst_section_marker(_pn):
-                        _seen_heading = True
-                    continue
-                if _pn in ("", ".", "-", "_") or is_abst_section_marker(_pn):
-                    continue
-                _abst_param_ids.append(_pd.get("id"))
-            if _seen_heading and _abst_param_ids:
-                _abst_filled = False
-                for _pid in _abst_param_ids:
-                    cursor.execute(
-                        "SELECT result_value FROM patient_parameter_results WHERE patient_id=? AND test_id=? AND parameter_id=? LIMIT 1",
-                        (patient_id, test_id, _pid),
-                    )
-                    _rv = cursor.fetchone()
-                    if _rv and _rv[0] is not None and str(_rv[0]).strip() not in ("", "-", "--", "."):
-                        _abst_filled = True
-                        break
-                if not _abst_filled:
-                    hide_abst_flag = True
-        except Exception:
-            pass
+    # Visibility is controlled only by the operator's explicit checkbox.
+    # An unticked option keeps the ABST section in the report even when some
+    # antibiotic result fields are still blank.
 
     _pf_rr = _prefetch_ref_ranges(cursor, [dict(_pp).get("id") for _pp in params]) if params else None
     _pf_pr = _prefetch_param_results(cursor, patient_id, test_id) if params else None
