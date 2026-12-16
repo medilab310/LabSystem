@@ -2469,6 +2469,53 @@ def wa_send_url(phone, text) -> str:
 
 
 
+def wa_launch_response(request, phone, text):
+    """Opens the patient's chat in the ORDINARY WhatsApp (never WhatsApp Business).
+    - Phone / tablet: launches the installed WhatsApp app directly
+        * Android -> intent with package=com.whatsapp (WhatsApp Business is
+          com.whatsapp.w4b, so it can never be picked)
+        * iPhone  -> whatsapp:// (Business uses whatsapp-smb://)
+    - Desktop: WhatsApp Web in the browser (as before).
+    A tiny page is returned so the app launch works reliably from a button tap,
+    with a big manual button as fallback."""
+    ua = ""
+    try:
+        ua = str(request.headers.get("user-agent", "")).lower()
+    except Exception:
+        pass
+    digits = re.sub(r"\D", "", str(phone or ""))
+    q_text = quote(str(text or ""), safe="")
+    q_phone = f"phone={digits}&" if digits else ""
+    is_android = "android" in ua
+    is_ios = any(k in ua for k in ("iphone", "ipad", "ipod"))
+    if not (is_android or is_ios) or WA_OPEN_MODE == "app":
+        return RedirectResponse(url=wa_send_url(phone, text), status_code=303)
+
+    web_fallback = f"https://api.whatsapp.com/send?{q_phone}text={q_text}"
+    if is_android:
+        app_url = (f"intent://send?{q_phone}text={q_text}"
+                   f"#Intent;scheme=whatsapp;package=com.whatsapp;"
+                   f"S.browser_fallback_url={quote(web_fallback, safe='')};end")
+    else:
+        app_url = f"whatsapp://send?{q_phone}text={q_text}"
+    import json as _wa_json
+    app_js = _wa_json.dumps(app_url)
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opening WhatsApp...</title></head>
+<body style="font-family:Arial,sans-serif;text-align:center;padding:48px 20px;background:#f0fdf4;">
+<h3 style="color:#166534;">Opening WhatsApp...</h3>
+<p style="color:#475569;">If WhatsApp does not open automatically, tap the button below.</p>
+<p><a href={html.escape(app_js)} id="go" style="display:inline-block;background:#25D366;color:#fff;
+padding:14px 28px;border-radius:10px;font-weight:700;font-size:16px;text-decoration:none;">Open WhatsApp</a></p>
+<script>
+var u = {app_js};
+document.getElementById('go').setAttribute('href', u);
+setTimeout(function(){{ window.location.href = u; }}, 150);
+</script></body></html>"""
+    return HTMLResponse(page)
+
+
 def normalize_wa_phone(raw) -> str:
     """Patient phone -> international digits for WhatsApp (Sri Lanka default)."""
     digits = re.sub(r"\D", "", str(raw or ""))
@@ -15388,8 +15435,7 @@ def billing_whatsapp(pid: int, request: Request):
     if not b["wa_phone"]:
         return HTMLResponse("<h3>This patient has no valid phone number for WhatsApp.</h3>"
                             "<p>Add a mobile number in the patient details and try again.</p>", status_code=400)
-    return RedirectResponse(url=wa_send_url(b['wa_phone'], _bill_whatsapp_text(b)),
-                            status_code=302)
+    return wa_launch_response(request, b['wa_phone'], _bill_whatsapp_text(b))
 
 
 # ---------------------------- RECEIPT ------------------------------
@@ -16456,8 +16502,7 @@ def whatsapp_share_report(patient_id: int, test_id: int, request: Request):
         f"Best regards,\nMedistar Medical Laboratory"
     )
     phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
-    wa_url = wa_send_url(phone, message)
-    return RedirectResponse(url=wa_url, status_code=303)
+    return wa_launch_response(request, phone, message)
 
 
 @app.get("/whatsapp-share-multi/{patient_id}")
@@ -16540,8 +16585,7 @@ def whatsapp_share_multi(patient_id: int, request: Request, tests: str = ""):
         f"Best regards,\nMedistar Medical Laboratory"
     )
     phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
-    wa_url = wa_send_url(phone, message)
-    return RedirectResponse(url=wa_url, status_code=303)
+    return wa_launch_response(request, phone, message)
 
 
 @app.get("/share-reports", response_class=HTMLResponse)
@@ -16917,7 +16961,7 @@ def _render_print_settings_page(s, success_banner):
          F("header_font_size_px", "Header Font Size (px)", "Investigation / Result / Unit headings", 7, 16, 1))
     card("fa-up-down", "Report Position &amp; Barcode", "Move the whole report up/down, barcode size",
          F("report_shift_y_mm", "Move Report Up / Down (mm)", "+ moves down, - moves up (report content only - letterhead stays fixed)", -30, 30, 0.5) +
-         F("barcode_width_px", "Barcode Length (px)", "Longer = wider barcode", 80, 600, 5) +
+         F("barcode_width_px", "Barcode Length (px)", "Longer = wider barcode", 80, 600, 1) +
          F("barcode_height_px", "Barcode Height (px)", "Lower = flatter barcode", 8, 60, 1) +
          F("printed_on_shift_y_mm", "Move &ldquo;Printed on&rdquo; Up / Down (mm)", "+ moves up, - moves down (only the Printed on line, bottom-left of the page)", -4, 40, 0.5))
     card("fa-arrows-up-down", "Section Position (Up / Down)", "Move each part of the report up or down on its own",
@@ -18680,13 +18724,20 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         _side_mm = round(float(print_settings.get("page_side_margin_mm", 15) or 15), 2)
     except (TypeError, ValueError):
         _side_mm = 15.0
-    _bc_w = int(print_settings.get("barcode_width_px", 220) or 220)
-    _bc_h = int(print_settings.get("barcode_height_px", 20) or 20)
-    # Snap the width to a whole number of pixels per bar (min 2px) so every bar
-    # is the same crisp width on screen and on paper (no blurry / merged bars).
-    _bc_mods = _code128b_modules(barcode_payload)
-    if _bc_mods:
-        _bc_w = _bc_mods * max(2, int(round(_bc_w / _bc_mods)))
+    # Barcode size comes EXACTLY from Print Settings (Barcode Length / Height).
+    # The barcode is an SVG (vector), so it scales to any width/height without
+    # blurring. (The old code snapped the width to a multiple of >=2px per bar,
+    # which silently ignored any length below ~286px and made the slider jump.)
+    try:
+        _bc_w = int(float(print_settings.get("barcode_width_px", 220) or 220))
+    except (TypeError, ValueError):
+        _bc_w = 220
+    try:
+        _bc_h = int(float(print_settings.get("barcode_height_px", 20) or 20))
+    except (TypeError, ValueError):
+        _bc_h = 20
+    _bc_w = max(80, min(600, _bc_w))
+    _bc_h = max(8, min(60, _bc_h))
 
     if show_letterhead_bg:
         screen_bg_css = (
@@ -18774,7 +18825,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             }}
             
             .top-barcode-container {{ text-align: right; margin-bottom: 8px; }}
-            .top-barcode-container img {{ height: {_bc_h}px; width: {_bc_w}px; object-fit: fill; display: block; margin-left: auto; image-rendering: crisp-edges; image-rendering: pixelated; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+            .top-barcode-container img {{ height: {_bc_h}px !important; width: {_bc_w}px !important; max-width: none; min-width: 0; object-fit: fill; display: block; margin-left: auto; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
 
             .patient-box {{ {('border: 1px solid #000; border-radius: 4px; padding: 4px 8px;' if print_settings.get('patient_box_border', 1) else 'border: none; border-radius: 0; padding: 4px 0;')} margin-bottom: 12px; background: transparent; }}
 
