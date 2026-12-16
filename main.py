@@ -1,6 +1,7 @@
 import sqlite3 as stdlib_sqlite
 import libsql
 import os
+import math
 import re
 import html
 from html.parser import HTMLParser
@@ -16092,13 +16093,16 @@ def _code128b_data_uri(text: str):
             for w in _CODE128_WIDTHS[val]:
                 width = int(w)
                 if is_bar:
-                    rects.append(f'<rect x="{x}" y="0" width="{width}" height="30"/>')
+                    # bar-width reduction (0.1 module each side): printing always
+                    # "fattens" bars a little; this keeps the spaces open so
+                    # neighbouring bars never merge into a thick blurry line.
+                    rects.append(f'<rect x="{x + 0.1:.2f}" y="0" width="{width - 0.2:.2f}" height="30"/>')
                 x += width
                 is_bar = not is_bar
         total = x + quiet
         svg = (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} 30" '
-            f'preserveAspectRatio="none" shape-rendering="crispEdges">'
+            f'preserveAspectRatio="none" shape-rendering="geometricPrecision">'
             f'<rect width="{total}" height="30" fill="#fff"/><g fill="#000">{"".join(rects)}</g></svg>'
         )
         return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("ascii")).decode("ascii")
@@ -18738,6 +18742,11 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         _bc_h = 20
     _bc_w = max(80, min(600, _bc_w))
     _bc_h = max(8, min(60, _bc_h))
+    # Clear-print safety: each thinnest bar must stay >= ~1.5px (~0.4mm). Below
+    # that, printers smear neighbouring bars together ("lines stuck together").
+    _bc_mods = _code128b_modules(barcode_payload)
+    if _bc_mods:
+        _bc_w = max(_bc_w, int(math.ceil(_bc_mods * 1.5)))
 
     if show_letterhead_bg:
         screen_bg_css = (
