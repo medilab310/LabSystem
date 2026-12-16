@@ -2453,6 +2453,22 @@ def test_has_abst_params(cursor, test_id) -> bool:
     return False
 
 
+# WhatsApp opening mode. "web" (default) opens WhatsApp Web directly in the
+# browser, so it uses the ordinary WhatsApp account linked to WhatsApp Web and
+# never triggers the installed WhatsApp Business desktop app (which hijacks
+# whatsapp:// links on Windows). Set env WA_OPEN_MODE=app to use the old
+# api.whatsapp.com behaviour.
+WA_OPEN_MODE = os.environ.get("WA_OPEN_MODE", "web").strip().lower()
+WA_SEND_BASE = ("https://api.whatsapp.com/send?" if WA_OPEN_MODE == "app"
+                else "https://web.whatsapp.com/send?")
+
+
+def wa_send_url(phone, text) -> str:
+    digits = re.sub(r"\D", "", str(phone or ""))
+    return WA_SEND_BASE + (f"phone={digits}&" if digits else "") + "text=" + quote(str(text or ""), safe="")
+
+
+
 def normalize_wa_phone(raw) -> str:
     """Patient phone -> international digits for WhatsApp (Sri Lanka default)."""
     digits = re.sub(r"\D", "", str(raw or ""))
@@ -6152,9 +6168,9 @@ body { font-family: 'Inter','Segoe UI',Arial,sans-serif; background: #f4f7fb; pa
 .pd-field { display: flex; flex-direction: column; gap: 5px; flex: 1 1 160px; min-width: 0; }
 .pd-field.grow { flex: 2 1 240px; }
 .pd-field label { font-size: 12px; font-weight: 700; color: var(--text,#12296b); }
-.pd-field input { height: 38px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border,#cbd5e1); background: var(--card,#fff);
+.pd-field select, .pd-field input { height: 38px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border,#cbd5e1); background: var(--card,#fff);
                   color: var(--text,#12296b); font-size: 13.5px; font-family: inherit; width: 100%; outline: none; }
-.pd-field input:focus { border-color: var(--primary,#0d47a1); box-shadow: 0 0 0 2px rgba(25,118,210,.25); }
+.pd-field select:focus, .pd-field input:focus { border-color: var(--primary,#0d47a1); box-shadow: 0 0 0 2px rgba(25,118,210,.25); }
 .pd-actions { display: flex; gap: 8px; }
 .pd-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 38px; padding: 0 16px; border-radius: 6px;
           font-size: 13px; font-weight: 700; cursor: pointer; border: 1px solid var(--border,#cbd5e1); background: var(--card,#fff);
@@ -6203,18 +6219,6 @@ def _pd_fmt_dt(raw):
         pass
     parts = text.replace("T", " ").split()
     return (parts[0] if parts else text), (parts[1][:5] if len(parts) > 1 else "")
-
-
-def _pd_tabs(active):
-    """The Active Patients / Cancel Bills tab switcher (same links as before)."""
-    a_on = " is-on" if active == "active" else ""
-    c_on = " is-on" if active == "cancel" else ""
-    return (
-        '<div class="pd-tabs">'
-        f'<a class="pd-tab{a_on}" href="/patients-dashboard"><i class="fa-solid fa-users"></i> Active Patients</a>'
-        f'<a class="pd-tab pd-tab-danger{c_on}" href="/patients-dashboard?tab=cancel_bills"><i class="fa-solid fa-ban"></i> Cancel Bills</a>'
-        '</div>'
-    )
 
 
 def _render_cancel_bills_tab(conn, cursor, search, msg):
@@ -6623,6 +6627,23 @@ loadQueue('');
     return HTMLResponse(content=page)
 
 
+def _pd_tabs(active):
+    """Today's Patients / All Patients / Cancel Bills tab switcher."""
+    t_on = " is-on" if active in ("active", "today") else ""
+    a_on = " is-on" if active == "all" else ""
+    c_on = " is-on" if active == "cancel" else ""
+    return (
+        '<div class="pd-tabs">'
+        f'<a class="pd-tab{t_on}" href="/patients-dashboard"><i class="fa-solid fa-calendar-day"></i> Today&#39;s Patients</a>'
+        f'<a class="pd-tab{a_on}" href="/patients-dashboard?tab=all"><i class="fa-solid fa-users"></i> All Patients</a>'
+        f'<a class="pd-tab pd-tab-danger{c_on}" href="/patients-dashboard?tab=cancel_bills"><i class="fa-solid fa-ban"></i> Cancel Bills</a>'
+        '</div>'
+    )
+
+
+PATIENTS_DASHBOARD_TODAY_PAGE_SIZE = 100
+
+
 @app.get("/patients-dashboard", response_class=HTMLResponse)
 def patients_dashboard(
     request: Request,
@@ -6633,6 +6654,9 @@ def patients_dashboard(
     cancelled_bill: Optional[str] = Query(None),
     tab: str = Query("active"),
     msg: Optional[str] = Query(None),
+    f_test: Optional[str] = Query(None, alias="test"),
+    f_doctor: Optional[str] = Query(None, alias="doctor"),
+    f_center: Optional[str] = Query(None, alias="center"),
 ):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -6645,67 +6669,93 @@ def patients_dashboard(
     if tab == "bill_test_management":
         return _render_bill_test_management_page(conn, cursor, search, msg, can_bill=user_can(request, "cashier_billing"))
 
-    # Shared WHERE clause, built once and reused for both the COUNT
-    # query (for pagination) and the actual page fetch, so the two
-    # never drift out of sync with each other.
-    # Cancelled bills must never appear in the active patient list.
-    where_sql = "WHERE (is_cancelled IS NULL OR is_cancelled = 0)"
+    f_test = (f_test or "").strip()
+    f_doctor = (f_doctor or "").strip()
+    f_center = (f_center or "").strip()
+    search = (search or "").strip()
+    start_date = (start_date or "").strip()
+    end_date = (end_date or "").strip()
+
+    # "Today's Patients" is the default view: ONLY patients registered today.
+    # Any search / filter (including the header search box and barcode scans)
+    # automatically switches to the All Patients view so older patients can
+    # still be found.
+    has_filters = bool(search or start_date or end_date or f_test or f_doctor or f_center)
+    show_all = (tab == "all") or has_filters
+    today_dt = now_colombo()
+    today_str = today_dt.strftime("%Y-%m-%d")
+
+    where_sql = "WHERE (p.is_cancelled IS NULL OR p.is_cancelled = 0)"
     where_params = []
 
-    if search and search.strip():
+    if not show_all:
+        # created_at is stored as Colombo wall-clock ISO text; compare the
+        # date part directly so early-morning registrations are never shifted.
+        where_sql += " AND substr(p.created_at, 1, 10) = ?"
+        where_params.append(today_str)
+
+    if search:
         search_term = f"%{_norm_scan(search)}%"
         if _ref_id(search) is not None:
-            where_sql += " AND id = ?"
+            where_sql += " AND p.id = ?"
             where_params.append(_ref_id(search))
         else:
-            _pc, _pp = _phone_sql_clause("phone", search)
-            where_sql += " AND (CAST(id AS TEXT) LIKE ? OR name LIKE ?" + _pc + ")"
-            where_params.extend([search_term, search_term] + ([_pp] if _pp else []))
+            _pc, _pp = _phone_sql_clause("p.phone", search)
+            where_sql += " AND (CAST(p.id AS TEXT) LIKE ? OR p.name LIKE ? OR p.manual_bill_no LIKE ?" + _pc + ")"
+            where_params.extend([search_term, search_term, search_term] + ([_pp] if _pp else []))
 
-    if start_date and start_date.strip():
-        where_sql += " AND DATE(created_at) >= ?"
-        where_params.append(start_date.strip())
+    if start_date:
+        where_sql += " AND substr(p.created_at, 1, 10) >= ?"
+        where_params.append(start_date)
 
-    if end_date and end_date.strip():
-        where_sql += " AND DATE(created_at) <= ?"
-        where_params.append(end_date.strip())
+    if end_date:
+        where_sql += " AND substr(p.created_at, 1, 10) <= ?"
+        where_params.append(end_date)
 
-    # 1. Total matching patients (for the pager) - a single lightweight
-    # COUNT(*), never the full row set.
-    cursor.execute(f"SELECT COUNT(*) FROM patients {where_sql}", where_params)
+    if f_test.isdigit():
+        where_sql += (" AND EXISTS (SELECT 1 FROM patient_assigned_tests fx "
+                      "WHERE fx.patient_id = p.id AND fx.test_id = ?)")
+        where_params.append(int(f_test))
+
+    if f_doctor:
+        doc_name_l = ""
+        try:
+            cursor.execute("SELECT name FROM doctors WHERE code = ?", (f_doctor,))
+            _dn = cursor.fetchone()
+            doc_name_l = str((_dn[0] if _dn else "") or "").strip().lower()
+        except Exception:
+            doc_name_l = ""
+        where_sql += " AND (p.doctor = ? OR LOWER(TRIM(COALESCE(p.doctor, ''))) = ?)"
+        where_params.extend([f_doctor, doc_name_l or f_doctor.lower()])
+
+    if f_center:
+        where_sql += " AND COALESCE(p.center, p.collecting_center, 'Main Branch') = ?"
+        where_params.append(f_center)
+
+    cursor.execute(f"SELECT COUNT(*) FROM patients p {where_sql}", where_params)
     total_patients = cursor.fetchone()[0] or 0
 
-    page_size = PATIENTS_DASHBOARD_PAGE_SIZE
+    page_size = PATIENTS_DASHBOARD_PAGE_SIZE if show_all else PATIENTS_DASHBOARD_TODAY_PAGE_SIZE
     total_pages = max(1, (total_patients + page_size - 1) // page_size)
     page = min(max(1, page), total_pages)
     offset = (page - 1) * page_size
 
-    # 2. Only the current page of patients, and only the columns the
-    # table actually renders (id, title, name, created_at) - not the
-    # entire patients row, and not the entire patient history.
-    query = f"""
-        SELECT id, title, name, created_at
-        FROM patients
+    cursor.execute(f"""
+        SELECT p.id AS id, p.title AS title, p.name AS name, p.created_at AS created_at,
+               p.doctor AS doctor_raw, d.name AS doctor_name, d.code AS doctor_code,
+               COALESCE(p.center, p.collecting_center, 'Main Branch') AS center_name
+        FROM patients p
+        LEFT JOIN doctors d ON d.code = p.doctor
         {where_sql}
-        ORDER BY id DESC
+        ORDER BY p.id DESC
         LIMIT ? OFFSET ?
-    """
-    cursor.execute(query, where_params + [page_size, offset])
+    """, where_params + [page_size, offset])
     patients = cursor.fetchall()
 
     patient_ids = [pat["id"] for pat in patients]
 
-    # 3. Batch-fetch assigned test codes and verified/pending status for
-    # just this page of patients, in a fixed handful of queries.
-    #
-    # ROOT CAUSE of the 7+ second load: the old version ran a per-patient
-    # loop that fired 3 extra queries for EVERY row on the page (assigned
-    # test codes, assigned-test results, parameter results) - each query
-    # is a full network round trip to Turso, not a local disk read. With
-    # up to 100 patients on screen that was 100 x 3 = 300+ round trips on
-    # a single page load. Below, the whole page's data is fetched with
-    # 3 queries total (regardless of how many patients are on the page),
-    # using WHERE patient_id IN (...) plus in-memory grouping.
+    # Batch-fetch test codes + verified status for this page only (3 queries
+    # total regardless of page size - each query is a network round trip).
     tests_by_patient = {}
     verified_patient_ids = set()
 
@@ -6745,6 +6795,38 @@ def patients_dashboard(
         for row in cursor.fetchall():
             verified_patient_ids.add(row["patient_id"])
 
+    # Dropdown options for the All Patients deep search.
+    test_opts_html = doctor_opts_html = center_opts_html = ""
+    if show_all:
+        try:
+            cursor.execute(f"SELECT id, test_name, {test_code_col} AS tcode FROM tests ORDER BY test_name")
+            for tr in cursor.fetchall():
+                tcode = str(tr["tcode"] or "").strip()
+                label = f"{tcode} - {tr['test_name']}" if tcode and tcode != str(tr["test_name"]) and tcode != str(tr["id"]) else str(tr["test_name"])
+                sel = " selected" if str(tr["id"]) == f_test else ""
+                test_opts_html += f'<option value="{tr["id"]}"{sel}>{html.escape(label)}</option>'
+        except Exception:
+            pass
+        try:
+            cursor.execute("SELECT code, name FROM doctors ORDER BY name")
+            for dr in cursor.fetchall():
+                code = str(dr["code"] or "")
+                sel = " selected" if code == f_doctor else ""
+                doctor_opts_html += (f'<option value="{html.escape(code, quote=True)}"{sel}>'
+                                     f'{html.escape(code)} - {html.escape(str(dr["name"] or ""))}</option>')
+        except Exception:
+            pass
+        try:
+            cursor.execute("SELECT center_name FROM collecting_centers ORDER BY center_name")
+            for cr in cursor.fetchall():
+                cname = str(cr["center_name"] or "")
+                if not cname:
+                    continue
+                sel = " selected" if cname == f_center else ""
+                center_opts_html += f'<option value="{html.escape(cname, quote=True)}"{sel}>{html.escape(cname)}</option>'
+        except Exception:
+            pass
+
     def _e(value):
         return html.escape(str(value if value is not None else ""), quote=True)
 
@@ -6753,12 +6835,11 @@ def patients_dashboard(
         p_id = pat["id"]
         ref_no = f"#{p_id}"
 
-        title_val = pat["title"] if "title" in pat.keys() and pat["title"] else ""
-        name_val = pat["name"] if "name" in pat.keys() and pat["name"] else ""
+        title_val = pat["title"] or ""
+        name_val = pat["name"] or ""
         patient_name = f"{title_val} {name_val}".strip()
 
-        created_at_raw = pat["created_at"] if "created_at" in pat.keys() and pat["created_at"] else ""
-        date_txt, time_txt = _pd_fmt_dt(created_at_raw)
+        date_txt, time_txt = _pd_fmt_dt(pat["created_at"] or "")
         date_cell = f"{date_txt}<small>{time_txt}</small>" if time_txt else date_txt
 
         test_codes_list = tests_by_patient.get(p_id, [])
@@ -6767,44 +6848,59 @@ def patients_dashboard(
             if test_codes_list else '<span class="pd-muted" style="font-style:italic;">No tests</span>'
         )
 
-        has_any_result = p_id in verified_patient_ids
-        if has_any_result:
+        if p_id in verified_patient_ids:
             status_badge = '<span class="pd-badge pd-ok"><i class="fa-solid fa-check"></i> Verified</span>'
         else:
             status_badge = '<span class="pd-badge pd-wait"><i class="fa-solid fa-hourglass-half"></i> Pending</span>'
+
+        extra_cells = ""
+        if show_all:
+            d_code = str(pat["doctor_code"] or "").strip()
+            d_name = str(pat["doctor_name"] or "").strip()
+            d_raw = str(pat["doctor_raw"] or "").strip()
+            if d_code and d_name:
+                doc_txt = f"{_e(d_name)} <span class=\"pd-muted\">({_e(d_code)})</span>"
+            elif d_raw and d_raw.lower() != "none":
+                doc_txt = _e(d_raw)
+            else:
+                doc_txt = '<span class="pd-muted">-</span>'
+            extra_cells = (f'<td>{doc_txt}</td>'
+                           f'<td>{_e(pat["center_name"])}</td>')
 
         table_rows_html += f"""
         <tr>
             <td class="pd-ref">{_e(ref_no)}</td>
             <td class="pd-name">{_e(patient_name)}</td>
             <td class="pd-tests">{tests_display}</td>
+            {extra_cells}
             <td class="pd-date">{date_cell}</td>
             <td>
                 <a href="/patient-results/{p_id}" title="Open results / print">{status_badge}</a>
             </td>
         </tr>"""
 
+    col_count = 7 if show_all else 5
     if not table_rows_html:
-        table_rows_html = """
+        empty_txt = ("No matching patients found." if show_all
+                     else "No patients registered today yet.")
+        table_rows_html = f"""
         <tr class="pd-empty">
-            <td colspan="5">
-                🔍 කිසිදු රෝගියෙකු හමු නොවී ඇත (No matching patients found).
+            <td colspan="{col_count}">
+                🔍 {empty_txt}
             </td>
         </tr>
         """
 
     conn.close()
 
-    # Prev/Next pagination controls, preserving the current search/date
-    # filters in the querystring so paging never loses the active filter.
     def _page_url(target_page):
         qs = [f"page={target_page}"]
-        if search:
-            qs.append(f"search={quote(search)}")
-        if start_date:
-            qs.append(f"start_date={quote(start_date)}")
-        if end_date:
-            qs.append(f"end_date={quote(end_date)}")
+        if show_all:
+            qs.append("tab=all")
+        for key, val in (("search", search), ("start_date", start_date), ("end_date", end_date),
+                         ("test", f_test), ("doctor", f_doctor), ("center", f_center)):
+            if val:
+                qs.append(f"{key}={quote(val)}")
         return "/patients-dashboard?" + "&".join(qs)
 
     prev_disabled = "pointer-events:none; opacity:0.4;" if page <= 1 else ""
@@ -6832,6 +6928,53 @@ def patients_dashboard(
         </div>
         """
 
+    if show_all:
+        filter_html = f"""
+            <form method="get" action="/patients-dashboard" class="pd-filter">
+                <input type="hidden" name="tab" value="all">
+                <div class="pd-field grow">
+                    <label for="pdSearch">Search Patient (Name, Ref No, Phone)</label>
+                    <input id="pdSearch" type="text" name="search" value="{html.escape(search, quote=True)}" placeholder="Type name, ref no or phone no...">
+                </div>
+                <div class="pd-field">
+                    <label for="pdTest">Test</label>
+                    <select id="pdTest" name="test"><option value="">All tests</option>{test_opts_html}</select>
+                </div>
+                <div class="pd-field">
+                    <label for="pdDoctor">Doctor (Code)</label>
+                    <select id="pdDoctor" name="doctor"><option value="">All doctors</option>{doctor_opts_html}</select>
+                </div>
+                <div class="pd-field">
+                    <label for="pdCenter">Center</label>
+                    <select id="pdCenter" name="center"><option value="">All centers</option>{center_opts_html}</select>
+                </div>
+                <div class="pd-field">
+                    <label for="pdStart">Start Date</label>
+                    <input id="pdStart" type="date" name="start_date" value="{html.escape(start_date, quote=True)}">
+                </div>
+                <div class="pd-field">
+                    <label for="pdEnd">End Date</label>
+                    <input id="pdEnd" type="date" name="end_date" value="{html.escape(end_date, quote=True)}">
+                </div>
+                <div class="pd-actions">
+                    <button type="submit" class="pd-btn pd-btn-primary"><i class="fa-solid fa-magnifying-glass"></i> Search</button>
+                    <a href="/patients-dashboard?tab=all" class="pd-btn">Reset</a>
+                </div>
+            </form>
+        """
+        extra_heads = "<th>Doctor</th><th>Center</th>"
+        tab_key = "all"
+    else:
+        filter_html = f"""
+            <div class="pd-notice ok">
+                <i class="fa-solid fa-calendar-day"></i>
+                Patients registered today &mdash; {today_dt.strftime("%d %b %Y")} &nbsp;|&nbsp; {total_patients} patient{'s' if total_patients != 1 else ''}
+                <span class="pd-muted" style="margin-left:auto;">Older patients: use the <b>All Patients</b> tab</span>
+            </div>
+        """
+        extra_heads = ""
+        tab_key = "today"
+
     return f"""
     <!DOCTYPE html>
     <html>
@@ -6845,28 +6988,11 @@ def patients_dashboard(
             <a href="/dashboard" class="back-link">&larr; Back to Dashboard</a>
             <h2 style="margin:0; font-size:20px;">Patients Result Management Dashboard</h2>
 
-            {_pd_tabs("active")}
+            {_pd_tabs(tab_key)}
 
             {cancelled_notice}
 
-            <form method="get" action="/patients-dashboard" class="pd-filter">
-                <div class="pd-field grow">
-                    <label for="pdSearch">Search Patient (Name, Ref No, Phone)</label>
-                    <input id="pdSearch" type="text" name="search" value="{html.escape(search or '', quote=True)}" placeholder="Type name, ref no or phone no...">
-                </div>
-                <div class="pd-field">
-                    <label for="pdStart">Start Date</label>
-                    <input id="pdStart" type="date" name="start_date" value="{html.escape(start_date or '', quote=True)}">
-                </div>
-                <div class="pd-field">
-                    <label for="pdEnd">End Date</label>
-                    <input id="pdEnd" type="date" name="end_date" value="{html.escape(end_date or '', quote=True)}">
-                </div>
-                <div class="pd-actions">
-                    <button type="submit" class="pd-btn pd-btn-primary"><i class="fa-solid fa-magnifying-glass"></i> Search</button>
-                    <a href="/patients-dashboard" class="pd-btn">Reset</a>
-                </div>
-            </form>
+            {filter_html}
 
             <div class="pd-tablewrap">
                 <table class="pd-table">
@@ -6875,6 +7001,7 @@ def patients_dashboard(
                             <th>Ref No</th>
                             <th>Patient Name</th>
                             <th>Assigned Tests</th>
+                            {extra_heads}
                             <th>Date</th>
                             <th>Status / Action</th>
                         </tr>
@@ -6889,6 +7016,7 @@ def patients_dashboard(
         </div>
     </body>
     </html>"""
+
 
 # -------------------------------------------------------------
 # 1. REGISTER PATIENT FORM (GET) - Dynamic Doctors & Centers Dropdowns
@@ -15260,7 +15388,7 @@ def billing_whatsapp(pid: int, request: Request):
     if not b["wa_phone"]:
         return HTMLResponse("<h3>This patient has no valid phone number for WhatsApp.</h3>"
                             "<p>Add a mobile number in the patient details and try again.</p>", status_code=400)
-    return RedirectResponse(url=f"https://wa.me/{b['wa_phone']}?text={quote(_bill_whatsapp_text(b), safe='')}",
+    return RedirectResponse(url=wa_send_url(b['wa_phone'], _bill_whatsapp_text(b)),
                             status_code=302)
 
 
@@ -15890,6 +16018,17 @@ _CODE128_WIDTHS = [
 ]
 
 
+def _code128b_modules(text: str) -> int:
+    """Total width (in modules, incl. quiet zones) of the Code 128-B barcode."""
+    try:
+        values = [104] + [ord(ch) - 32 for ch in text]
+        checksum = (104 + sum(i * v for i, v in enumerate(values[1:], start=1))) % 103
+        values += [checksum, 106]
+        return 20 + sum(int(w) for v in values for w in _CODE128_WIDTHS[v])
+    except Exception:
+        return 0
+
+
 def _code128b_data_uri(text: str):
     """Returns an SVG data: URI of a Code 128-B barcode for `text` (the lab
     reference number), or None if it cannot be encoded."""
@@ -16317,7 +16456,7 @@ def whatsapp_share_report(patient_id: int, test_id: int, request: Request):
         f"Best regards,\nMedistar Medical Laboratory"
     )
     phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
-    wa_url = "https://api.whatsapp.com/send?" + (f"phone={phone}&" if phone else "") + f"text={quote(message)}"
+    wa_url = wa_send_url(phone, message)
     return RedirectResponse(url=wa_url, status_code=303)
 
 
@@ -16401,7 +16540,7 @@ def whatsapp_share_multi(patient_id: int, request: Request, tests: str = ""):
         f"Best regards,\nMedistar Medical Laboratory"
     )
     phone = normalize_wa_phone(patient.get("phone") or patient.get("telephone") or patient.get("mobile"))
-    wa_url = "https://api.whatsapp.com/send?" + (f"phone={phone}&" if phone else "") + f"text={quote(message)}"
+    wa_url = wa_send_url(phone, message)
     return RedirectResponse(url=wa_url, status_code=303)
 
 
@@ -16485,7 +16624,7 @@ def share_reports_page(request: Request, q: str = ""):
                        style="width:100%; padding:6px; border:1px solid #cbd5e1; border-radius:4px; font-size:12px;">
             </td>
             <td style="padding:10px; border-bottom:1px solid #eee; text-align:right; white-space:nowrap;">
-                <a href="https://api.whatsapp.com/send?text={wa_text}" target="_blank"
+                <a href="{WA_SEND_BASE}text={wa_text}" target="_blank"
                    style="background:#25D366; color:white; padding:6px 10px; text-decoration:none; border-radius:4px; font-size:12px; font-weight:bold; margin-right:5px;">
                     📲 Share via WhatsApp
                 </a>
@@ -18009,7 +18148,9 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         _bc_dt = datetime.strptime(_bc_dt, "%d/%m/%Y %I:%M %p").strftime("%d/%m/%y %H:%M")
     except Exception:
         pass
-    barcode_payload = "|".join(x for x in (_bc_clean(ref_no), _bc_clean(patient_name)[:18], _bc_age, _bc_dt) if x and x != "N/A")
+    # Only the reference number is encoded: a short code gives wide, thick bars that
+    # print clearly and scan reliably (name/age/date in the code made it far too dense).
+    barcode_payload = _bc_clean(ref_no)
 
     department = "GENERAL"
     specimen = "N/A"
@@ -18541,6 +18682,11 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
         _side_mm = 15.0
     _bc_w = int(print_settings.get("barcode_width_px", 220) or 220)
     _bc_h = int(print_settings.get("barcode_height_px", 20) or 20)
+    # Snap the width to a whole number of pixels per bar (min 2px) so every bar
+    # is the same crisp width on screen and on paper (no blurry / merged bars).
+    _bc_mods = _code128b_modules(barcode_payload)
+    if _bc_mods:
+        _bc_w = _bc_mods * max(2, int(round(_bc_w / _bc_mods)))
 
     if show_letterhead_bg:
         screen_bg_css = (
@@ -18628,7 +18774,7 @@ def _report_html_impl(patient_id: int, test_id: int, request: Request,
             }}
             
             .top-barcode-container {{ text-align: right; margin-bottom: 8px; }}
-            .top-barcode-container img {{ height: {_bc_h}px; width: {_bc_w}px; object-fit: fill; display: block; margin-left: auto; }}
+            .top-barcode-container img {{ height: {_bc_h}px; width: {_bc_w}px; object-fit: fill; display: block; margin-left: auto; image-rendering: crisp-edges; image-rendering: pixelated; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
 
             .patient-box {{ {('border: 1px solid #000; border-radius: 4px; padding: 4px 8px;' if print_settings.get('patient_box_border', 1) else 'border: none; border-radius: 0; padding: 4px 0;')} margin-bottom: 12px; background: transparent; }}
 
@@ -19907,7 +20053,7 @@ def whatsapp_marketing_page(request: Request, q: str = ""):
             var cb = tr ? tr.querySelector('.mkt-pick') : null;
             var name = cb ? cb.getAttribute('data-name') : '';
             if (!phone){{ alert('Invalid phone number'); return; }}
-            window.open('https://wa.me/' + phone.replace('+', '') + '?text=' + encodeURIComponent(buildMsg(name)), '_blank');
+            window.open('https://web.whatsapp.com/send?phone=' + phone.replace('+', '') + '&text=' + encodeURIComponent(buildMsg(name)), '_blank');
         }}
         function copyNumbers(){{
             var nums = Array.prototype.map.call(document.querySelectorAll('.mkt-pick:checked'), function(c){{ return c.value; }});
@@ -19945,7 +20091,7 @@ def whatsapp_marketing_page(request: Request, q: str = ""):
                 var phone = normalizePhone(c.value);
                 if (!phone){{ prog.textContent = 'Skipping invalid number (' + c.value + ')...'; setTimeout(next, 300); return; }}
                 var name = c.getAttribute('data-name') || '';
-                window.open('https://wa.me/' + phone.replace('+', '') + '?text=' + encodeURIComponent(buildMsg(name)), '_blank');
+                window.open('https://web.whatsapp.com/send?phone=' + phone.replace('+', '') + '&text=' + encodeURIComponent(buildMsg(name)), '_blank');
                 prog.textContent = 'Opening ' + i + ' / ' + picks.length + ' ...';
                 setTimeout(next, 1200);
             }}
