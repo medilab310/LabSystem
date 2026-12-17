@@ -3978,7 +3978,7 @@ __SHELL_HEADER__
               <div class="ms-stat-sub"><span class="ms-trend down"><i class="fa-solid fa-hourglass-half"></i> awaiting results</span></div>
             </div>
             <div class="ms-stat-spark"><svg viewBox="0 0 120 30" preserveAspectRatio="none"><defs><linearGradient id="spk4" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f59e0b" stop-opacity="0.3"/><stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02"/></linearGradient></defs><path d="M0.0,19.5 L13.3,15.6 L26.7,17.4 L40.0,12.6 L53.3,15.0 L66.7,9.6 L80.0,11.4 L93.3,6.6 L106.7,8.4 L120.0,3.6 L120,30 L0,30 Z" fill="url(#spk4)"/><path d="M0.0,19.5 L13.3,15.6 L26.7,17.4 L40.0,12.6 L53.3,15.0 L66.7,9.6 L80.0,11.4 L93.3,6.6 L106.7,8.4 L120.0,3.6" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/></svg></div>
-            <a href="/patients-dashboard" class="ms-stat-link">View Pending <i class="fa-solid fa-chevron-right"></i></a>
+            <a href="/patients-dashboard?tab=pending" class="ms-stat-link">View Pending <i class="fa-solid fa-chevron-right"></i></a>
           </div>
         </div>
 
@@ -6680,10 +6680,12 @@ def _pd_tabs(active):
     t_on = " is-on" if active in ("active", "today") else ""
     a_on = " is-on" if active == "all" else ""
     c_on = " is-on" if active == "cancel" else ""
+    p_on = " is-on" if active == "pending" else ""
     return (
         '<div class="pd-tabs">'
         f'<a class="pd-tab{t_on}" href="/patients-dashboard"><i class="fa-solid fa-calendar-day"></i> Today&#39;s Patients</a>'
         f'<a class="pd-tab{a_on}" href="/patients-dashboard?tab=all"><i class="fa-solid fa-users"></i> All Patients</a>'
+        f'<a class="pd-tab{p_on}" href="/patients-dashboard?tab=pending"><i class="fa-solid fa-hourglass-half"></i> Pending Reports</a>'
         f'<a class="pd-tab pd-tab-danger{c_on}" href="/patients-dashboard?tab=cancel_bills"><i class="fa-solid fa-ban"></i> Cancel Bills</a>'
         '</div>'
     )
@@ -6729,14 +6731,24 @@ def patients_dashboard(
     # automatically switches to the All Patients view so older patients can
     # still be found.
     has_filters = bool(search or start_date or end_date or f_test or f_doctor or f_center)
-    show_all = (tab == "all") or has_filters
+    # Today's Patients tab search (tab=today) and the Pending Reports tab
+    # (tab=pending) keep their own scope; the old behaviour (header search
+    # box / barcode scan -> All Patients) is unchanged.
+    is_today_tab = (tab == "today")
+    is_pending_tab = (tab == "pending")
+    show_all = (tab == "all") or (has_filters and not is_today_tab and not is_pending_tab)
     today_dt = now_colombo()
     today_str = today_dt.strftime("%Y-%m-%d")
 
     where_sql = "WHERE (p.is_cancelled IS NULL OR p.is_cancelled = 0)"
     where_params = []
 
-    if not show_all:
+    if is_pending_tab:
+        # Pending Reports: any date, patients with at least one test that has
+        # not been saved yet (same rule as the dashboard Pending Reports card).
+        where_sql += (" AND EXISTS (SELECT 1 FROM patient_assigned_tests pq "
+                      "WHERE pq.patient_id = p.id AND pq.saved_at IS NULL)")
+    elif not show_all:
         # created_at is stored as Colombo wall-clock ISO text; compare the
         # date part directly so early-morning registrations are never shifted.
         where_sql += " AND substr(p.created_at, 1, 10) = ?"
@@ -6929,8 +6941,12 @@ def patients_dashboard(
 
     col_count = 7 if show_all else 5
     if not table_rows_html:
-        empty_txt = ("No matching patients found." if show_all
-                     else "No patients registered today yet.")
+        if show_all or search:
+            empty_txt = "No matching patients found."
+        elif is_pending_tab:
+            empty_txt = "No pending reports. Everything is completed."
+        else:
+            empty_txt = "No patients registered today yet."
         table_rows_html = f"""
         <tr class="pd-empty">
             <td colspan="{col_count}">
@@ -6945,6 +6961,10 @@ def patients_dashboard(
         qs = [f"page={target_page}"]
         if show_all:
             qs.append("tab=all")
+        elif is_pending_tab:
+            qs.append("tab=pending")
+        elif is_today_tab:
+            qs.append("tab=today")
         for key, val in (("search", search), ("start_date", start_date), ("end_date", end_date),
                          ("test", f_test), ("doctor", f_doctor), ("center", f_center)):
             if val:
@@ -7013,15 +7033,40 @@ def patients_dashboard(
         extra_heads = "<th>Doctor</th><th>Center</th>"
         tab_key = "all"
     else:
-        filter_html = f"""
+        _scope_tab = "pending" if is_pending_tab else "today"
+        _search_form = f"""
+            <form method="get" action="/patients-dashboard" class="pd-filter">
+                <input type="hidden" name="tab" value="{_scope_tab}">
+                <div class="pd-field grow">
+                    <label for="pdSearch">Search Patient (Name, Ref No, Phone)</label>
+                    <input id="pdSearch" type="text" name="search" value="{html.escape(search, quote=True)}" placeholder="Type name, ref no or phone no...">
+                </div>
+                <div class="pd-actions">
+                    <button type="submit" class="pd-btn pd-btn-primary"><i class="fa-solid fa-magnifying-glass"></i> Search</button>
+                    <a href="/patients-dashboard?tab={_scope_tab}" class="pd-btn">Reset</a>
+                </div>
+            </form>
+        """
+        if is_pending_tab:
+            filter_html = f"""
+            <div class="pd-notice ok" style="background:#fff7ed;color:#c2410c;border:1px solid #fdba74;">
+                <i class="fa-solid fa-hourglass-half"></i>
+                Pending reports (all dates) &nbsp;|&nbsp; {total_patients} patient{'s' if total_patients != 1 else ''}
+            </div>
+            {_search_form}
+            """
+            tab_key = "pending"
+        else:
+            filter_html = f"""
             <div class="pd-notice ok">
                 <i class="fa-solid fa-calendar-day"></i>
                 Patients registered today &mdash; {today_dt.strftime("%d %b %Y")} &nbsp;|&nbsp; {total_patients} patient{'s' if total_patients != 1 else ''}
                 <span class="pd-muted" style="margin-left:auto;">Older patients: use the <b>All Patients</b> tab</span>
             </div>
-        """
+            {_search_form}
+            """
+            tab_key = "today"
         extra_heads = ""
-        tab_key = "today"
 
     return f"""
     <!DOCTYPE html>
